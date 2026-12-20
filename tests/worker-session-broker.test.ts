@@ -766,4 +766,99 @@ describe("SessionBroker renewal from a Moodle mobile token", () => {
     expect(upstream.mintSession).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(await response.json())).not.toContain("not signed in");
   });
+
+  it("stores a verified mobileToken supplied via PUT /session without re-probing launch.php, and ignores a mismatched-user token", async () => {
+    const SUPPLIED = { wstoken: "supplied-ws", privatetoken: "supplied-pt" };
+    const upstream = {
+      ...mobileUpstream(),
+      verifyMobileTokenUser: vi.fn(async () => 42),
+    };
+    const broker = new SessionBroker(state(), env(), { upstream, now: () => 1_000 });
+
+    const accepted = await putSession(broker, { ...candidate(OLD_COOKIE, null), mobileToken: SUPPLIED });
+    expect(accepted.status).toBe(201);
+    expect(await accepted.json()).toMatchObject({ renewal: "mobile_token" });
+    expect(upstream.verifyMobileTokenUser).toHaveBeenCalledWith(SUPPLIED);
+    expect(upstream.captureMobileToken).not.toHaveBeenCalled();
+
+    // A token belonging to another Moodle userid must be discarded instead of stored.
+    const OTHER = { wstoken: "other-ws", privatetoken: "other-pt" };
+    const mismatchUpstream = {
+      ...mobileUpstream(),
+      captureMobileToken: vi.fn(async () => null),
+      verifyMobileTokenUser: vi.fn(async () => 999),
+    };
+    const mismatchBroker = new SessionBroker(state(), env(), { upstream: mismatchUpstream, now: () => 1_000 });
+    const fallback = await putSession(mismatchBroker, { ...candidate(OLD_COOKIE, null), mobileToken: OTHER });
+    expect(fallback.status).toBe(201);
+    expect(await fallback.json()).toMatchObject({ renewal: "sign_in" });
+    expect(mismatchUpstream.verifyMobileTokenUser).toHaveBeenCalledWith(OTHER);
+    expect(mismatchUpstream.captureMobileToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("accepts a verified mobileToken on POST /session/adopt and rejects one without privatetoken", async () => {
+    const ADOPTED = { wstoken: "adopted-ws", privatetoken: "adopted-pt" };
+    const upstream = {
+      ...mobileUpstream(),
+      verifyMobileTokenUser: vi.fn(async () => 42),
+    };
+    const broker = new SessionBroker(state(), env(), { upstream, now: () => 1_000 });
+
+    const bad = await broker.fetch(new Request("https://session-broker/session/adopt", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cookieName: "MoodleSession", cookieValue: OLD_COOKIE, allowNewOwner: true, mobileToken: { wstoken: "only-ws" } }),
+    }));
+    expect(bad.status).toBe(400);
+
+    const ok = await broker.fetch(new Request("https://session-broker/session/adopt", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cookieName: "MoodleSession", cookieValue: OLD_COOKIE, allowNewOwner: true, mobileToken: ADOPTED }),
+    }));
+    expect(ok.status).toBe(201);
+    expect(await ok.json()).toMatchObject({ renewal: "mobile_token" });
+    expect(upstream.captureMobileToken).not.toHaveBeenCalled();
+  });
+
+  it("serializes concurrent MCP tools/call requests on the same Moodle session", async () => {
+    let active = 0;
+    let peak = 0;
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      const orig = resolve;
+      releaseFirst = orig;
+    });
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const info = new URL(String(input)).searchParams.get("info");
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        if (info === "core_webservice_get_site_info") {
+          markFirstStarted();
+          await firstEntered;
+          return Response.json([{ error: false, data: { userid: 42, fullname: "Student", sitename: "Example", siteurl: MOODLE_ORIGIN } }]);
+        }
+        return Response.json([{ error: false, data: [{ id: 5, fullname: "Unit", shortname: "U" }] }]);
+      } finally {
+        active -= 1;
+      }
+    });
+    const broker = new SessionBroker(state(), env(), { upstream: validUpstream(), fetchImpl, now: () => 1_000 });
+    await putSession(broker, candidate(OLD_COOKIE, null));
+
+    const first = callTool(broker, "get_user", {});
+    await firstStarted;
+    const second = callTool(broker, "units", {});
+    await new Promise((r) => setTimeout(r, 15));
+    expect(peak).toBe(1);
+    releaseFirst();
+
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    expect(peak).toBe(1);
+  });
 });

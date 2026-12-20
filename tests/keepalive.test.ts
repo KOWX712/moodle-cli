@@ -2,6 +2,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { formatAuthStatus } from "../src/formatters.js";
 import {
   buildKeepalivePlist,
   getAuthStatus,
@@ -94,7 +95,7 @@ describe("keepAliveOnce", () => {
         userid: 7,
         savedAt: 1000,
         cookieInvalidated,
-        mobileToken: { wstoken: "ws-token", privatetoken: "private" },
+        mobileToken: { wstoken: "ws-token", privatetoken: "private", recordedAt: 500 },
       },
       { homeDir },
     );
@@ -130,7 +131,12 @@ describe("keepAliveOnce", () => {
     // The browser/cookie-store path must not be reached when the token works.
     expect(authenticate).not.toHaveBeenCalled();
     const cached = await readCachedSession(BASE_URL, { homeDir, now: () => 9000 });
-    expect(cached).toMatchObject({ cookieValue: "renewed", sesskey: "new-sess", cookieSource: "mobile-token" });
+    expect(cached).toMatchObject({
+      cookieValue: "renewed",
+      sesskey: "new-sess",
+      cookieSource: "mobile-token",
+      mobileToken: { wstoken: "ws-token", privatetoken: "private", recordedAt: 500 },
+    });
   });
 
   it("rejects an anonymous page from the mobile-token mint and falls back", async () => {
@@ -227,23 +233,58 @@ describe("getAuthStatus", () => {
       cache_age_minutes: 10,
       session_alive: true,
       session_time_remaining_seconds: 600,
+      session_expires_at: new Date(601_000 + 600_000).toISOString(),
       keepalive_installed: false,
       mobile_service: null,
       renewal: "sign_in",
+      renewal_token_present: false,
+      renewal_token_recorded_at: null,
+      renewal_token_age_seconds: null,
+      renewal_token_expiry: null,
+      renewal_rotates_token: false,
+      renewal_extends_token: false,
     });
+    expect(formatAuthStatus(status)).toContain("Renewal token");
   });
 
-  it("reports mobile token renewal once a token is held", async () => {
+  it("reports mobile token age, unknown expiry, and unchanged-token renewal behavior", async () => {
     const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-keepalive-"));
     await writeCachedSession(
-      { baseUrl: BASE_URL, cookieName: COOKIE.name, cookieValue: COOKIE.value, sesskey: "sess", userid: 7, savedAt: 1000, mobileServiceEnabled: true, mobileToken: { wstoken: "ws", privatetoken: "private" } },
+      {
+        baseUrl: BASE_URL,
+        cookieName: COOKIE.name,
+        cookieValue: COOKIE.value,
+        sesskey: "sess",
+        userid: 7,
+        savedAt: 1000,
+        mobileServiceEnabled: true,
+        mobileToken: { wstoken: "ws", privatetoken: "private", recordedAt: 1000 },
+      },
       { homeDir },
     );
     const fetchImpl = vi.fn(async () => jsonResponse([{ error: false, data: { userid: 7, timeremaining: 600 } }]));
 
-    const status = await getAuthStatus(BASE_URL, { homeDir, fetchImpl: fetchImpl as unknown as typeof fetch, now: () => 1000 });
-    expect(status).toMatchObject({ mobile_service: true, renewal: "mobile_token" });
-    expect(JSON.stringify(status)).not.toContain("private");
+    const now = 1000 + 5 * 60_000;
+    const status = await getAuthStatus(BASE_URL, { homeDir, fetchImpl: fetchImpl as unknown as typeof fetch, now: () => now });
+    expect(status).toMatchObject({
+      mobile_service: true,
+      renewal: "mobile_token",
+      renewal_token_present: true,
+      renewal_token_recorded_at: new Date(1000).toISOString(),
+      renewal_token_age_seconds: 300,
+      renewal_token_expiry: "unknown",
+      renewal_rotates_token: false,
+      renewal_extends_token: false,
+      session_expires_at: new Date(now + 600_000).toISOString(),
+    });
+    const serialized = JSON.stringify(status);
+    expect(serialized).not.toContain("private");
+    expect(serialized).not.toContain('"ws"');
+    const text = formatAuthStatus(status);
+    expect(text).toContain("held");
+    expect(text).toContain("expiry unknown");
+    expect(text).toContain("no rotation or extension");
+    expect(text).not.toContain("private");
   });
 });
 

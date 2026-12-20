@@ -3,7 +3,8 @@ import { access, mkdir } from "node:fs/promises";
 import { accessSync, constants as fsConstants } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { CDP_PROFILE_DIR_NAME } from "./constants.js";
+import { CDP_PROFILE_DIR_NAME, MOBILE_LAUNCH_PATH } from "./constants.js";
+import { sitePath } from "./site-root.js";
 
 /**
  * Sign-in by driving a Chromium browser the CLI owns, instead of reading the
@@ -56,6 +57,25 @@ export interface CdpLoginOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Called once the browser window is up, so the CLI can prompt the user. */
   onOpened?: () => void;
+  /**
+   * Report navigations whose URL starts with this prefix, including redirects
+   * to a custom app scheme that Chromium refuses to follow. Used to read a
+   * launch.php token straight from the browser instead of racing a second request.
+   */
+  captureUrlPrefix?: string;
+  onCapturedUrl?: (url: string) => void;
+  /**
+   * Run the sign-in as a logged-out session on this origin: clear the browser's
+   * cookies for it first, then steer the document request that follows the
+   * identity provider's callback back to `url`.
+   *
+   * Clearing forces launch.php through require_login, so Moodle marks the new
+   * session just-logged-in instead of reusing a browser session. Steering keeps
+   * that flag set: when an SSO plugin loses Moodle's stored return URL, the
+   * callback lands on the site home, whose first page render consumes the flag,
+   * and launch.php then withholds the private renewal token.
+   */
+  freshLogin?: { origin: string; siteRoot?: string };
 }
 
 export interface CdpLoginResult {
@@ -201,7 +221,7 @@ export async function loginWithCdp(options: CdpLoginOptions): Promise<CdpLoginRe
   const timeoutMs = options.timeoutMs ?? (headless ? DEFAULT_HEADLESS_TIMEOUT_MS : DEFAULT_INTERACTIVE_TIMEOUT_MS);
   const pollIntervalMs = options.pollIntervalMs ?? 500;
 
-  const child = spawnImpl(browser.path, launchFlags(profileDir, options.url, headless), {
+  const child = spawnImpl(browser.path, launchFlags(profileDir, options.freshLogin ? "about:blank" : options.url, headless), {
     stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
   });
 
@@ -209,6 +229,16 @@ export async function loginWithCdp(options: CdpLoginOptions): Promise<CdpLoginRe
   try {
     await connection.handshake(options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS);
     options.onOpened?.();
+    const capture = options.captureUrlPrefix && options.onCapturedUrl
+      ? { prefix: options.captureUrlPrefix, onUrl: options.onCapturedUrl }
+      : undefined;
+    if (capture || options.freshLogin) {
+      await connection.setupLaunchInterception({
+        launchUrl: options.url,
+        capture,
+        freshLogin: options.freshLogin,
+      });
+    }
 
     const deadline = now() + timeoutMs;
     while (now() < deadline) {
@@ -238,6 +268,7 @@ class CdpConnection {
   private nextId = 1;
   private buffer = "";
   private readonly pending = new Map<number, (message: CdpMessage) => void>();
+  private readonly eventHandlers: Array<(message: CdpMessage) => void> = [];
   closed = false;
   private exited = false;
   private hardKill?: ReturnType<typeof setTimeout>;
@@ -285,18 +316,32 @@ class CdpConnection {
       if (typeof message.id === "number") {
         this.pending.get(message.id)?.(message);
         this.pending.delete(message.id);
+      } else if (typeof message.method === "string") {
+        for (const handler of this.eventHandlers) {
+          try {
+            handler(message);
+          } catch {
+            // A listener failure must never break the CDP transport.
+          }
+        }
       }
     }
   }
 
-  private call(method: string, params: Record<string, unknown> = {}, timeoutMs = this.timeouts.rpc ?? RPC_TIMEOUT_MS): Promise<CdpMessage> {
+  private call(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = this.timeouts.rpc ?? RPC_TIMEOUT_MS,
+    sessionId?: string,
+  ): Promise<CdpMessage> {
     if (this.closed) return Promise.resolve({ error: { message: "browser closed" } });
     const id = this.nextId++;
     const toBrowser = this.child.stdio[3] as NodeJS.WritableStream | null;
     const request = new Promise<CdpMessage>((resolve) => {
       this.pending.set(id, resolve);
+      const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
       try {
-        toBrowser?.write(`${JSON.stringify({ id, method, params })}\0`);
+        toBrowser?.write(`${JSON.stringify(payload)}\0`);
       } catch {
         // Writing to a dead pipe throws synchronously on some platforms; resolve
         // as an error rather than letting it escape.
@@ -319,6 +364,229 @@ class CdpConnection {
         "Could not talk to the browser over remote debugging.",
         "Update the browser, or run `moodle auth login --paste` instead.",
       );
+    }
+  }
+
+  /**
+   * Attach one DevTools session per page target to combine custom-scheme token
+   * capture and fresh-login callback steering. Sharing one session avoids
+   * duplicate Fetch domains racing on the same target.
+   *
+   * When capturing launch.php, pause its document response before Chromium acts
+   * on the custom-scheme redirect: on a desktop that redirect invokes xdg-open
+   * (or open/explorer.exe) and can open the user's default browser with the
+   * token URL. Answering locally stops that hand-off while preserving any
+   * Set-Cookie headers. Sites may force `moodlemobile://` via `forcedurlscheme`,
+   * so the Location header is matched by scheme shape as well as `prefix`.
+   *
+   * When `freshLogin` is set, clear origin cookies first, then steer post-SSO
+   * redirects landing outside the site's login/auth paths back to `launchUrl`
+   * before a Moodle page render can consume `justloggedin`.
+   */
+  async setupLaunchInterception(options: {
+    launchUrl: string;
+    capture?: { prefix: string; onUrl: (url: string) => void };
+    freshLogin?: { origin: string; siteRoot?: string };
+  }): Promise<void> {
+    const { launchUrl, capture, freshLogin } = options;
+    const rpc = this.timeouts.rpc ?? RPC_TIMEOUT_MS;
+    if (freshLogin) {
+      await this.call("Storage.clearDataForOrigin", { origin: freshLogin.origin, storageTypes: "cookies" }, rpc);
+    }
+
+    const siteRoot = freshLogin ? (freshLogin.siteRoot ?? deriveSiteRoot(launchUrl, freshLogin.origin)) : undefined;
+    const launchRelPath = siteRoot ? sitePath(siteRoot, launchUrl) : null;
+
+    let launchPattern: string | undefined;
+    if (capture) {
+      try {
+        const launch = new URL(launchUrl);
+        launchPattern = `${launch.origin}${launch.pathname}*`;
+      } catch {
+        launchPattern = undefined;
+      }
+    }
+
+    const fetchPatterns: Array<{ urlPattern: string; resourceType: string; requestStage: string }> = [];
+    if (capture && launchPattern) {
+      fetchPatterns.push({ urlPattern: launchPattern, resourceType: "Document", requestStage: "Response" });
+    }
+    if (freshLogin) {
+      fetchPatterns.push({ urlPattern: `${freshLogin.origin}/*`, resourceType: "Document", requestStage: "Request" });
+    }
+
+    const attached = new Set<string>();
+    const sessions = new Set<string>();
+    const seen = new Set<string>();
+    const paused = new Map<string, { method: string; url: string; afterAuth: boolean }>();
+    let steered = 0;
+    let sawAuthStep = false;
+
+    const report = (url: unknown): void => {
+      if (!capture || typeof url !== "string" || seen.has(url)) return;
+      if (!url.startsWith(capture.prefix) && !isLaunchSchemeUrl(url)) return;
+      seen.add(url);
+      try {
+        capture.onUrl(url);
+      } catch {
+        // Caller parsing must not stop network event handling.
+      }
+    };
+    const reportHeaders = (headers: unknown): void => {
+      if (!headers || typeof headers !== "object") return;
+      for (const [name, value] of Object.entries(headers)) {
+        if (name.toLowerCase() === "location" && typeof value === "string") report(value);
+      }
+    };
+
+    const blockedBody = Buffer.from("<!doctype html><title>Moodle sign-in complete</title>").toString("base64");
+    const attach = async (targetId: string): Promise<string | undefined> => {
+      if (attached.has(targetId)) return undefined;
+      attached.add(targetId);
+      const reply = await this.call("Target.attachToTarget", { targetId, flatten: true }, rpc);
+      const sessionId = typeof reply.result?.sessionId === "string" ? reply.result.sessionId : undefined;
+      if (!sessionId) return undefined;
+      sessions.add(sessionId);
+      if (capture) {
+        await this.call("Network.enable", {}, rpc, sessionId);
+      }
+      if (fetchPatterns.length) {
+        await this.call("Fetch.enable", { patterns: fetchPatterns }, rpc, sessionId);
+      }
+      return sessionId;
+    };
+
+    this.eventHandlers.push((message) => {
+      if (message.method === "Target.targetCreated") {
+        const info = message.params?.targetInfo as { type?: unknown; targetId?: unknown } | undefined;
+        if (info?.type === "page" && typeof info.targetId === "string" && !attached.has(info.targetId)) {
+          void attach(info.targetId).catch(() => undefined);
+        }
+        return;
+      }
+      if (message.sessionId && !sessions.has(message.sessionId)) return;
+
+      if (message.method === "Fetch.requestPaused") {
+        const params = message.params as
+          | {
+              requestId?: unknown;
+              request?: { url?: unknown; method?: unknown };
+              redirectedRequestId?: unknown;
+              responseStatusCode?: unknown;
+              responseErrorReason?: unknown;
+              responseHeaders?: unknown;
+            }
+          | undefined;
+        const requestId = typeof params?.requestId === "string" ? params.requestId : undefined;
+        if (!requestId) return;
+        const sessionId = message.sessionId;
+        const isResponseStage = typeof params?.responseStatusCode === "number"
+          || typeof params?.responseErrorReason === "string";
+
+        if (isResponseStage) {
+          if (typeof params?.responseErrorReason === "string") {
+            void this.call("Fetch.failRequest", { requestId, errorReason: params.responseErrorReason }, rpc, sessionId);
+            return;
+          }
+          if (capture) {
+            const location = responseHeader(params?.responseHeaders, "location");
+            if (location && (location.startsWith(capture.prefix) || isLaunchSchemeUrl(location))) {
+              report(location);
+              const setCookies = responseHeadersByName(params?.responseHeaders, "set-cookie");
+              void this.call("Fetch.fulfillRequest", {
+                requestId,
+                responseCode: 200,
+                responseHeaders: [
+                  { name: "content-type", value: "text/html; charset=utf-8" },
+                  ...setCookies,
+                ],
+                body: blockedBody,
+              }, rpc, sessionId);
+              return;
+            }
+          }
+          void this.continuePausedResponse(requestId, sessionId);
+          return;
+        }
+
+        const url = typeof params?.request?.url === "string" ? params.request.url : undefined;
+        if (freshLogin && siteRoot && url) {
+          const method = typeof params?.request?.method === "string" ? params.request.method : "";
+          const fromId = typeof params?.redirectedRequestId === "string" ? params.redirectedRequestId : undefined;
+          const from = fromId ? paused.get(fromId) : undefined;
+          const fromPath = from ? sitePath(siteRoot, from.url) : null;
+          const path = sitePath(siteRoot, url);
+          if (
+            (method === "POST" && path !== null && (path.startsWith("/login/") || isAuthCallbackPath(path)))
+            || (isAuthCallbackPath(path) && hasAuthCallbackParams(url))
+          ) {
+            sawAuthStep = true;
+          }
+          const afterAuth = method === "GET" && (
+            sawAuthStep
+            || (from !== undefined && (from.afterAuth || from.method === "POST" || isAuthCallbackPath(fromPath)))
+          );
+          paused.set(requestId, { method, url, afterAuth });
+          const isLoginStep = path === null || path === launchRelPath || path.startsWith("/login/") || isAuthCallbackPath(path);
+          if (afterAuth && !isLoginStep && steered < 3) {
+            steered += 1;
+            void this.call("Fetch.failRequest", { requestId, errorReason: "Aborted" }, rpc, sessionId).then(() =>
+              this.call("Page.navigate", { url: launchUrl }, rpc, sessionId),
+            );
+            return;
+          }
+        }
+        void this.call("Fetch.continueRequest", { requestId }, rpc, sessionId);
+      } else if (capture && message.method === "Network.requestWillBeSent") {
+        const params = message.params as
+          | { request?: { url?: unknown }; redirectResponse?: { headers?: unknown } }
+          | undefined;
+        reportHeaders(params?.redirectResponse?.headers);
+        report(params?.request?.url);
+      } else if (capture && message.method === "Network.responseReceived") {
+        const params = message.params as
+          | { response?: { url?: unknown; headers?: unknown } }
+          | undefined;
+        reportHeaders(params?.response?.headers);
+        report(params?.response?.url);
+      }
+    });
+
+    await this.call("Target.setDiscoverTargets", { discover: true }, rpc);
+    const targets = await this.call("Target.getTargets", {}, rpc);
+    const infos = Array.isArray(targets.result?.targetInfos) ? targets.result.targetInfos : [];
+    let firstSessionId: string | undefined;
+    for (const info of infos) {
+      const target = info as { type?: unknown; targetId?: unknown };
+      if (target?.type === "page" && typeof target.targetId === "string") {
+        const sessionId = await attach(target.targetId).catch(() => undefined);
+        if (!firstSessionId && sessionId) firstSessionId = sessionId;
+      }
+    }
+
+    if (freshLogin) {
+      if (firstSessionId) {
+        await this.call("Page.navigate", { url: launchUrl }, rpc, firstSessionId);
+      } else {
+        // Create an about:blank page and attach Fetch before navigating so
+        // launchUrl cannot race ahead of interception setup.
+        const created = await this.call("Target.createTarget", { url: "about:blank" }, rpc);
+        const createdId = typeof created.result?.targetId === "string" ? created.result.targetId : undefined;
+        const createdSession = createdId ? await attach(createdId).catch(() => undefined) : undefined;
+        if (createdSession) {
+          await this.call("Page.navigate", { url: launchUrl }, rpc, createdSession);
+        } else {
+          await this.call("Target.createTarget", { url: launchUrl }, rpc);
+        }
+      }
+    }
+  }
+
+  private async continuePausedResponse(requestId: string, sessionId: string | undefined): Promise<void> {
+    const rpc = this.timeouts.rpc ?? RPC_TIMEOUT_MS;
+    const reply = await this.call("Fetch.continueResponse", { requestId }, rpc, sessionId);
+    if (reply.error) {
+      await this.call("Fetch.continueRequest", { requestId }, rpc, sessionId);
     }
   }
 
@@ -356,8 +624,58 @@ class CdpConnection {
 
 interface CdpMessage {
   id?: number;
-  result?: { cookies?: unknown };
+  method?: string;
+  params?: Record<string, unknown>;
+  sessionId?: string;
+  result?: { cookies?: unknown; sessionId?: unknown; targetId?: unknown; targetInfos?: unknown };
   error?: { message?: string };
+}
+
+function responseHeader(headers: unknown, wanted: string): string | undefined {
+  return responseHeadersByName(headers, wanted)[0]?.value;
+}
+
+function responseHeadersByName(headers: unknown, wanted: string): Array<{ name: string; value: string }> {
+  if (!Array.isArray(headers)) return [];
+  const matches: Array<{ name: string; value: string }> = [];
+  for (const entry of headers) {
+    if (!entry || typeof entry !== "object") continue;
+    const header = entry as { name?: unknown; value?: unknown };
+    if (typeof header.name === "string" && header.name.toLowerCase() === wanted && typeof header.value === "string") {
+      matches.push({ name: header.name, value: header.value });
+    }
+  }
+  return matches;
+}
+
+function deriveSiteRoot(launchUrl: string, fallbackOrigin: string): string {
+  try {
+    const parsed = new URL(launchUrl);
+    if (parsed.pathname.endsWith(MOBILE_LAUNCH_PATH)) {
+      const prefix = parsed.pathname.slice(0, -MOBILE_LAUNCH_PATH.length).replace(/\/+$/u, "");
+      return `${parsed.origin}${prefix}`;
+    }
+    return parsed.origin;
+  } catch {
+    return fallbackOrigin;
+  }
+}
+
+function isAuthCallbackPath(path: string | null): boolean {
+  return path !== null && (path.startsWith("/auth/") || path === "/admin/oauth2callback.php");
+}
+
+function hasAuthCallbackParams(rawUrl: string): boolean {
+  try {
+    const params = new URL(rawUrl).searchParams;
+    return params.has("code") || params.has("state") || params.has("ticket") || params.has("token");
+  } catch {
+    return false;
+  }
+}
+
+function isLaunchSchemeUrl(url: string): boolean {
+  return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/token=/u.test(url);
 }
 
 async function isExecutable(path: string): Promise<boolean> {

@@ -6,7 +6,7 @@ import {
   parseForumDiscussionGroupHtml,
   parseForumDiscussionHtml,
   parseForumDiscussionRefsHtml,
-  parseForumGroupsHtml,
+  parseForumGroupSelectorHtml,
   parseForumViewCmidFromDiscussionHtml,
   parseHtml,
 } from "./scraper.js";
@@ -194,17 +194,29 @@ export class ForumModule {
     const startScope = this.cacheScope();
     const html = await this.forumViewHtml(forumCmid);
     const root = parseHtml(html);
-    const groups = parseForumGroupsHtml(root);
-    const refs = groups.length ? [] : parseForumDiscussionRefsHtml(root, this.baseUrl);
-    const seenIds = new Set(refs.map((ref) => ref.id));
-
-    if (groups.length) {
-      const groupPages = await mapLimit(groups, 6, async ([groupId, groupName]) => ({
+    const { groups, hasAllParticipants, selectedGroupId } = parseForumGroupSelectorHtml(root);
+    let refs: ForumDiscussionRef[];
+    if (hasAllParticipants) {
+      // Visible-groups forums can list 100+ tutorial groups while offering option value="0"
+      // ("All participants"), which returns every discussion in one page instead of N requests.
+      const allRoot = selectedGroupId === 0
+        ? root
+        : parseHtml(await this.loadPage(FORUM_VIEW_PATH, { id: forumCmid, group: 0 }));
+      refs = parseForumDiscussionRefsHtml(allRoot, this.baseUrl);
+    } else if (groups.length) {
+      refs = [];
+      const seenIds = new Set<number>();
+      const selectedGroup = selectedGroupId ? groups.find(([groupId]) => groupId === selectedGroupId) : undefined;
+      const toFetch = selectedGroup ? groups.filter(([groupId]) => groupId !== selectedGroupId) : groups;
+      const groupPages: Array<{ groupId: number; groupName: string; refs: ForumDiscussionRef[] }> = selectedGroup
+        ? [{ groupId: selectedGroup[0], groupName: selectedGroup[1], refs: parseForumDiscussionRefsHtml(root, this.baseUrl) }]
+        : [];
+      const fetched = await mapLimit(toFetch, 6, async ([groupId, groupName]) => ({
         groupId,
         groupName,
         refs: parseForumDiscussionRefsHtml(await this.loadPage(FORUM_VIEW_PATH, { id: forumCmid, group: groupId }), this.baseUrl),
       }));
-      for (const { groupId, groupName, refs: groupRefs } of groupPages) {
+      for (const { groupId, groupName, refs: groupRefs } of [...groupPages, ...fetched]) {
         for (const ref of groupRefs) {
           if (seenIds.has(ref.id)) {
             continue;
@@ -213,6 +225,8 @@ export class ForumModule {
           refs.push({ ...ref, group_id: groupId, group_name: groupName });
         }
       }
+    } else {
+      refs = parseForumDiscussionRefsHtml(root, this.baseUrl);
     }
 
     if (this.versionToken() === startToken && this.cacheScope() === startScope) {
@@ -253,7 +267,7 @@ export class ForumModule {
     const sections = await this.loadCourseContents(courseId);
     return sections.flatMap((section) =>
       section.activities
-        .filter((activity) => activity.modname === "forum")
+        .filter((activity) => activity.modname === "forum" && activity.available !== false)
         .map((activity) => ({
           id: activity.id,
           name: activity.name,

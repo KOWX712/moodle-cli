@@ -121,6 +121,54 @@ describe("Worker Moodle session upstream", () => {
     })).rejects.toThrow("Moodle returned HTTP 503");
   });
 
+  it("follows same-site dashboard redirects like /my/ -> /my/courses.php while rejecting off-site SSO redirects", async () => {
+    const seen: string[] = [];
+    const redirected = new FetchMoodleSessionUpstream(ORIGIN, vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      seen.push(url);
+      if (url === `${ORIGIN}/my/`) {
+        expect(new Headers(init?.headers).get("cookie")).toBe("MoodleSession=live");
+        return new Response(null, {
+          status: 303,
+          headers: {
+            location: `${ORIGIN}/my/courses.php`,
+            "set-cookie": "MoodleSession=rotated; Path=/; HttpOnly",
+          },
+        });
+      }
+      expect(url).toBe(`${ORIGIN}/my/courses.php`);
+      expect(new Headers(init?.headers).get("cookie")).toBe("MoodleSession=rotated");
+      return new Response('<script>M.cfg={"sesskey":"sess-courses"};</script><div data-userid="104786"></div>');
+    }) as unknown as typeof fetch);
+
+    await expect(redirected.validate({
+      moodleOrigin: ORIGIN,
+      cookieName: "MoodleSession",
+      cookieValue: "live",
+      expectedRevision: 0,
+    })).resolves.toEqual({
+      valid: true,
+      sesskey: "sess-courses",
+      moodleUserId: 104786,
+      remainingSeconds: null,
+      rotatedCookie: "rotated",
+    });
+    expect(seen).toEqual([`${ORIGIN}/my/`, `${ORIGIN}/my/courses.php`]);
+
+    const ssoFetch = vi.fn(async () => new Response(null, {
+      status: 302,
+      headers: { location: "https://idp.example.com/sso" },
+    }));
+    const sso = new FetchMoodleSessionUpstream(ORIGIN, ssoFetch as unknown as typeof fetch);
+    await expect(sso.validate({
+      moodleOrigin: ORIGIN,
+      cookieName: "MoodleSession",
+      cookieValue: "expired",
+      expectedRevision: 0,
+    })).resolves.toEqual({ valid: false, code: "SESSION_EXPIRED" });
+    expect(ssoFetch).toHaveBeenCalledTimes(1);
+  });
+
   it("bounds both mint requests by one deadline", async () => {
     const signals: (AbortSignal | null | undefined)[] = [];
     const upstream = new FetchMoodleSessionUpstream(ORIGIN, async (input, init) => {
@@ -162,5 +210,21 @@ describe("Worker Moodle session upstream", () => {
       controller.abort();
       timeout.mockRestore();
     }
+  });
+
+  it("verifies a supplied mobile token owner through core_webservice_get_site_info", async () => {
+    const upstream = new FetchMoodleSessionUpstream(ORIGIN, async (input, init) => {
+      const url = new URL(String(input));
+      expect(url.pathname).toBe("/webservice/rest/server.php");
+      expect(url.searchParams.has("wstoken")).toBe(false);
+      expect(new URLSearchParams(String(init?.body)).get("wstoken")).toBe("ws-token");
+      return Response.json({ userid: 42 });
+    });
+    await expect(upstream.verifyMobileTokenUser({ wstoken: "ws-token", privatetoken: "pt" })).resolves.toBe(42);
+
+    const refusing = new FetchMoodleSessionUpstream(ORIGIN, async () =>
+      Response.json({ exception: "moodle_exception", errorcode: "invalidtoken", message: "Invalid token" }),
+    );
+    await expect(refusing.verifyMobileTokenUser({ wstoken: "bad", privatetoken: "pt" })).resolves.toBeNull();
   });
 });

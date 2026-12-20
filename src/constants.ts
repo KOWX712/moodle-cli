@@ -22,6 +22,7 @@ export const GRADE_REPORT_INDEX_PATH = "/grade/report/index.php";
 export const GRADE_REPORT_OVERVIEW_PATH = "/grade/report/overview/index.php";
 export const GRADE_REPORT_PATH = "/grade/report/user/index.php";
 export const LOGIN_PATH = "/login/index.php";
+export const LOGIN_TOKEN_PATH = "/login/token.php";
 
 // Moodle's built-in mobile app bridge. `launch.php` mints a Web Service token
 // for an already-authenticated browser session; the autologin pair then trades
@@ -84,6 +85,8 @@ export const ENV_MOODLE_BASE_URL = "MOODLE_BASE_URL";
 export const ENV_MOODLE_URL = "MOODLE_URL";
 export const ENV_MOODLE_CONFIG = "MOODLE_CONFIG";
 export const ENV_MOODLE_TOKEN = "MOODLE_TOKEN";
+export const ENV_MOODLE_USERNAME = "MOODLE_USERNAME";
+export const ENV_MOODLE_PASSWORD = "MOODLE_PASSWORD";
 
 export const MOODLE_SESSION_COOKIE_PREFIX = "MoodleSession";
 

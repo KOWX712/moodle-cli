@@ -29,6 +29,8 @@ export interface OverviewInput {
 
 export interface CourseInput {
   courseId: number;
+  /** Skip scraping HTML course pages solely to fill missing restriction text when the caller only needs section structure or activity names. */
+  includeAvailabilityReasons?: boolean;
 }
 
 export interface CourseDetail {
@@ -115,7 +117,7 @@ export interface MoodleClientPort {
   getOverview(todoLimit?: number, todoDays?: number, alertsLimit?: number): Promise<Overview>;
   getTodo?(limit?: number, days?: number, courseId?: number): Promise<TodoItem[]>;
   getCourses(): Promise<Course[]>;
-  getCourseContents(courseId: number): Promise<Section[]>;
+  getCourseContents(courseId: number, options?: { includeAvailabilityReasons?: boolean }): Promise<Section[]>;
   getActivities(courseId: number): Promise<Activity[]>;
   getActivity(activityId: number): Promise<ActivityDetail & { type: string }>;
   getQuizAttempt?(attemptId: number): Promise<QuizAttemptReview>;
@@ -171,10 +173,12 @@ export function createMoodleGateway(client: MoodleClientPort, hooks: GatewayHook
     ...(client.getTodo ? { getDue: (days: number, courseId?: number) => client.getTodo!(Number.MAX_SAFE_INTEGER, days, courseId) } : {}),
     ...(client.submitAssignmentFiles ? { submitAssignment: (input: SubmitLocalFilesRequest) => client.submitAssignmentFiles!({ ...input, ...(hooks.onSubmitProgress ? { onProgress: hooks.onSubmitProgress } : {}) }) } : {}),
     listCourses: () => client.getCourses(),
-    async getCourse({ courseId }) {
+    async getCourse({ courseId, includeAvailabilityReasons }) {
       const [courses, sections] = await Promise.all([
         client.getCourses(),
-        client.getCourseContents(courseId),
+        includeAvailabilityReasons === false
+          ? client.getCourseContents(courseId, { includeAvailabilityReasons: false })
+          : client.getCourseContents(courseId),
       ]);
       const course = courses.find((item) => item.id === courseId);
       if (!course) {

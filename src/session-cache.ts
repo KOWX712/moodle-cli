@@ -35,7 +35,9 @@ export interface CachedSession {
   coursesCache?: { at: number; courses: Course[] };
   // A durable Moodle mobile Web Service token, when the site offers one. It
   // renews the session cookie without a browser; see mobile-login-core.ts.
-  mobileToken?: { wstoken: string; privatetoken?: string };
+  // recordedAt is the local time this CLI first stored the token: Moodle does
+  // not expose token creation or expiry, so the age is only a local observation.
+  mobileToken?: { wstoken: string; privatetoken?: string; recordedAt?: number };
   // Whether this instance exposes the mobile web service, detected once and
   // cached so we neither re-probe a known-unsupported site nor keep trying to
   // capture a token it will never grant.
@@ -224,7 +226,15 @@ function parseCachedSession(raw: string): CachedSession | null {
       ? { coursesCache: { at: session.coursesCache.at, courses: session.coursesCache.courses as Course[] } }
       : {}),
     ...(isRecord(session.mobileToken) && typeof session.mobileToken.wstoken === "string"
-      ? { mobileToken: { wstoken: session.mobileToken.wstoken, ...(typeof session.mobileToken.privatetoken === "string" ? { privatetoken: session.mobileToken.privatetoken } : {}) } }
+      ? {
+          mobileToken: {
+            wstoken: session.mobileToken.wstoken,
+            ...(typeof session.mobileToken.privatetoken === "string" ? { privatetoken: session.mobileToken.privatetoken } : {}),
+            ...(typeof session.mobileToken.recordedAt === "number" && Number.isFinite(session.mobileToken.recordedAt)
+              ? { recordedAt: session.mobileToken.recordedAt }
+              : {}),
+          },
+        }
       : {}),
     ...(typeof session.mobileServiceEnabled === "boolean" ? { mobileServiceEnabled: session.mobileServiceEnabled } : {}),
   };

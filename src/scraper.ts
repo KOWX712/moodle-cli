@@ -1561,20 +1561,36 @@ export function parseForumDiscussionRefsHtml(html: string | HTMLElement, baseUrl
   return refs;
 }
 
-export function parseForumGroupsHtml(html: string | HTMLElement): Array<[number, string]> {
+export interface ForumGroupSelector {
+  groups: Array<[number, string]>;
+  hasAllParticipants: boolean;
+  selectedGroupId: number | null;
+}
+
+export function parseForumGroupSelectorHtml(html: string | HTMLElement): ForumGroupSelector {
   const root = asRoot(html);
   const select = first(root, ["form#selectgroup select[name='group']", "select[name='group']"]);
   if (!select) {
-    return [];
+    return { groups: [], hasAllParticipants: false, selectedGroupId: null };
   }
 
   const groups: Array<[number, string]> = [];
   const seen = new Set<string>();
+  let hasAllParticipants = false;
+  let selectedGroupId: number | null = null;
   for (const option of select.querySelectorAll("option")) {
-    const groupId = safeInt(option.getAttribute("value"));
+    const raw = option.getAttribute("value");
+    const isSelected = option.getAttribute("selected") !== undefined;
+    if (raw === "0") {
+      hasAllParticipants = true;
+      if (isSelected) selectedGroupId = 0;
+      continue;
+    }
+    const groupId = safeInt(raw);
     if (!groupId) {
       continue;
     }
+    if (isSelected) selectedGroupId = groupId;
     const groupName = cleanNodeText(option);
     const key = `${groupId}:${groupName}`;
     if (seen.has(key)) {
@@ -1583,7 +1599,11 @@ export function parseForumGroupsHtml(html: string | HTMLElement): Array<[number,
     seen.add(key);
     groups.push([groupId, groupName]);
   }
-  return groups;
+  return { groups, hasAllParticipants, selectedGroupId };
+}
+
+export function parseForumGroupsHtml(html: string | HTMLElement): Array<[number, string]> {
+  return parseForumGroupSelectorHtml(html).groups;
 }
 
 export function parseForumGroupIdsHtml(html: string | HTMLElement): number[] {

@@ -102,6 +102,7 @@ it("reports the refusal instead of looping when both calendar services are disab
   const { client, calls } = timelineDisabledSite({ 11: [], 12: [] }, { perCourseDisabled: true });
   await expect(client.getTodo(20, 30)).rejects.toMatchObject({ moodleErrorCode: "servicenotavailable" });
   await expect(client.getTodo(20, 30, 11)).rejects.toMatchObject({ moodleErrorCode: "servicenotavailable" });
-  // The timeline once, each unit once; both refusals are learned, so the second read stays local.
-  expect(calls.filter((call) => call.methodname.startsWith("core_calendar_"))).toHaveLength(3);
+  // The timeline once, then the coalesced per-unit batch stops at the first unit's refusal;
+  // both refusals are learned, so the second read stays local.
+  expect(calls.filter((call) => call.methodname.startsWith("core_calendar_"))).toHaveLength(2);
 });

@@ -4,6 +4,7 @@
 // cookie to createMoodleClientCore from `moodle-cli/core`. The runtime-neutral mobile-token
 // exchange stays in core.
 export {
+  authenticateWithNativeCredentials,
   authenticateWithPastedCookie,
   getAuthenticatedSession,
   getAuthenticatedSessionWithBrowserFallback,

@@ -44,56 +44,47 @@ function terminal(answers: { select?: string[]; confirm?: boolean[] } = {}) {
 function deps(overrides: Partial<OnboardingDeps> = {}): OnboardingDeps {
   return {
     baseUrl: BASE_URL,
-    platform: "darwin",
     showWordmark: () => undefined,
     storesBlocked: async () => false,
     openInBrowser: async () => undefined,
     readBrowserSession: async () => session,
     browserLogin: async () => session,
     pasteLogin: async () => session,
-    keepaliveInstalled: async () => false,
-    installKeepalive: async () => ({ interval_minutes: 30, plist_path: "/tmp/keepalive.plist" }),
     ...overrides,
   };
 }
 
 describe("first-run sign-in", () => {
-  it("opens the login page, reads the session after Enter, then installs renewal", async () => {
-    const { ui, log } = terminal({ select: ["own-browser"], confirm: [true, true] });
+  it("opens the login page and reads the session after Enter without offering a background job", async () => {
+    const { ui, log } = terminal({ select: ["own-browser"], confirm: [true] });
     const openInBrowser = vi.fn(async () => undefined);
-    const installKeepalive = vi.fn(async () => ({ interval_minutes: 30, plist_path: "/tmp/keepalive.plist" }));
-    expect(await signInInteractively(ui, deps({ openInBrowser, installKeepalive }))).toBe(session);
+    expect(await signInInteractively(ui, deps({ openInBrowser }))).toBe(session);
     expect(openInBrowser).toHaveBeenCalledWith(LOGIN_URL);
-    expect(installKeepalive).toHaveBeenCalledOnce();
     expect(log).toEqual([
       expect.stringContaining("note[One-time setup]: No Moodle session for"),
       "select: How do you want to sign in? [own-browser cli-browser paste stop]",
       `confirm: Signed in at ${LOGIN_URL}? Enter reads the session from your browser`,
       "spin: Reading the session from your browser",
       "done: Signed in as userid 7",
-      expect.stringContaining("note[Stay signed in]: A background job can renew this session every 30 minutes"),
-      "confirm: Renew the session automatically?",
-      "step: Renewing every 30 min; agent at /tmp/keepalive.plist",
     ]);
+    expect(log.some(line => /keepalive|Stay signed in|Renew the session automatically/iu.test(line))).toBe(false);
   });
 
   it("comes back to the menu when the browser has no session yet, and takes a paste instead", async () => {
-    const { ui, log } = terminal({ select: ["own-browser", "paste"], confirm: [true, false] });
+    const { ui, log } = terminal({ select: ["own-browser", "paste"], confirm: [true] });
     const readBrowserSession = vi.fn(async () => { throw new AuthError(`No usable MoodleSession found for ${BASE_URL}.`, "Log in first."); });
-    const installKeepalive = vi.fn(async () => ({ interval_minutes: 30, plist_path: "/tmp/keepalive.plist" }));
-    expect(await signInInteractively(ui, deps({ readBrowserSession, installKeepalive }))).toBe(session);
-    expect(installKeepalive).not.toHaveBeenCalled();
+    expect(await signInInteractively(ui, deps({ readBrowserSession }))).toBe(session);
     expect(log).toContain(`fail: No usable MoodleSession found for ${BASE_URL}.`);
     expect(log).toContain(`info: Finish signing in at ${LOGIN_URL} in the browser you use, then choose the first option again.`);
     expect(log).toContain("select: Try another way? [own-browser cli-browser paste stop]");
     expect(log).toContain("step: Signed in as userid 7");
-    expect(log).toContain("info: Later: moodle auth keepalive install");
+    expect(log.some(line => line.includes("keepalive"))).toBe(false);
   });
 
-  it("drops the own-browser path when no cookie store can be read, and skips renewal off macOS", async () => {
+  it("drops the own-browser path when no cookie store can be read", async () => {
     const { ui, log } = terminal({ select: ["cli-browser"] });
     const browserLogin = vi.fn(async (onOpened: (url: string) => void) => { onOpened(LOGIN_URL); return session; });
-    expect(await signInInteractively(ui, deps({ platform: "linux", storesBlocked: async () => true, browserLogin }))).toBe(session);
+    expect(await signInInteractively(ui, deps({ storesBlocked: async () => true, browserLogin }))).toBe(session);
     expect(log[0]).toContain("cannot read your browser's cookies");
     expect(log).toContain("select: How do you want to sign in? [cli-browser paste stop]");
     expect(log.some(line => line.startsWith("confirm:"))).toBe(false);
@@ -107,9 +98,10 @@ describe("first-run sign-in", () => {
     expect(log).toContain("info: Install Chrome, or use moodle auth login --paste.");
   });
 
-  it("does not ask about renewal when the agent is already installed", async () => {
+  it("finishes sign-in without asking to install a background renewal job", async () => {
     const { ui, log } = terminal({ select: ["paste"] });
-    await signInInteractively(ui, deps({ keepaliveInstalled: async () => true }));
-    expect(log.some(line => line.includes("Stay signed in"))).toBe(false);
+    await signInInteractively(ui, deps());
+    expect(log.some(line => line.startsWith("confirm:"))).toBe(false);
+    expect(log.some(line => /keepalive|Stay signed in/iu.test(line))).toBe(false);
   });
 });

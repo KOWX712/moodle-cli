@@ -1,8 +1,10 @@
+import { EventEmitter } from "node:events";
 import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  authenticateWithNativeCredentials,
   authenticateWithPastedCookie,
   authFailureHint,
   braveProfilePaths,
@@ -17,8 +19,17 @@ import {
 } from "../src/auth.js";
 import type { CdpCookie, CdpLoginOptions, CdpLoginResult } from "../src/cdp-login.js";
 import { browserCookieStores, cookieStoresBlocked, unreadableCookieStores } from "../src/cookie-stores.js";
-import { loadConfig, normalizeBaseUrl } from "../src/config.js";
-import { ENV_MOODLE_BASE_URL, ENV_MOODLE_CONFIG, ENV_MOODLE_SESSION, ENV_MOODLE_TOKEN, ENV_MOODLE_URL } from "../src/constants.js";
+import { md5Hex } from "../src/mobile-login-core.js";
+import { loadConfig, normalizeBaseUrl, saveBaseUrl } from "../src/config.js";
+import {
+  ENV_MOODLE_BASE_URL,
+  ENV_MOODLE_CONFIG,
+  ENV_MOODLE_PASSWORD,
+  ENV_MOODLE_SESSION,
+  ENV_MOODLE_TOKEN,
+  ENV_MOODLE_URL,
+  ENV_MOODLE_USERNAME,
+} from "../src/constants.js";
 import { deleteCachedSession, readCachedSession, writeCachedSession } from "../src/session-cache.js";
 import { render, resolveFormat } from "@bunizao/cli-kit";
 import { runCli } from "../src/cli.js";
@@ -163,6 +174,234 @@ describe("auth chain", () => {
 
     expect(cdpLogin).toHaveBeenCalledOnce();
     expect(session).toMatchObject({ userid: 9, sesskey: "fresh-sess" });
+  });
+
+  it("enters through launch.php on browser-SSO sites and captures the token from the browser redirect", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-auth-sso-"));
+    const order: string[] = [];
+    let launchCalls = 0;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/lib/ajax/service-nologin.php")) {
+        return new Response(JSON.stringify([{
+          error: false,
+          data: { enablewebservices: 1, enablemobilewebservice: 1, typeoflogin: 3 },
+        }]), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.pathname.endsWith("/admin/tool/mobile/launch.php")) {
+        launchCalls += 1;
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    let openedUrl = "";
+    const cdpLogin = vi.fn(async (options: CdpLoginOptions): Promise<CdpLoginResult> => {
+      openedUrl = options.url;
+      expect(options.captureUrlPrefix).toBe("moodlecli://");
+      expect(options.freshLogin).toEqual({ origin: BASE_URL, siteRoot: BASE_URL });
+      const passport = new URL(options.url).searchParams.get("passport") ?? "";
+      const forged = Buffer.from(["wrong-sig", "ws-evil", "private-evil"].join(":::"), "utf8").toString("base64");
+      const token = Buffer.from([md5Hex(`${BASE_URL}${passport}`), "ws-sso", "private-sso"].join(":::"), "utf8").toString("base64");
+      const cookies = [cdpCookie("MoodleSession", "sso-cookie")];
+      order.push("capture");
+      options.onCapturedUrl?.(`moodlecli://token=${forged}`);
+      options.onCapturedUrl?.(`moodlecli://token=${token}/`);
+      expect(await options.isDone(cookies)).toBe(true);
+      return { cookies, browserName: "Chrome" };
+    });
+
+    const session = await getAuthenticatedSessionWithBrowserFallback(BASE_URL, {
+      homeDir,
+      browserCookieProvider: async () => [],
+      validateSession: async () => {
+        order.push("validate");
+        return { sesskey: "sso-sess", userid: 42 };
+      },
+      cdpLogin,
+      fetch: fetchImpl as unknown as typeof fetch,
+      captureMobileToken: true,
+    });
+
+    const opened = new URL(openedUrl);
+    expect(opened.pathname).toBe("/admin/tool/mobile/launch.php");
+    expect(opened.searchParams.get("service")).toBe("moodle_mobile_app");
+    expect(opened.searchParams.get("urlscheme")).toBe("moodlecli");
+    expect(order).toEqual(["capture", "validate"]);
+    expect(launchCalls).toBe(0);
+    expect(session).toMatchObject({ userid: 42, sesskey: "sso-sess" });
+    expect(await readCachedSession(BASE_URL, { homeDir })).toMatchObject({
+      cookieValue: "sso-cookie",
+      userid: 42,
+      mobileServiceEnabled: true,
+      mobileToken: { wstoken: "ws-sso", privatetoken: "private-sso" },
+    });
+  });
+
+  it("preserves an existing private token when a re-login launch redirect omits privatetoken", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-auth-preserve-pt-"));
+    await writeCachedSession({
+      baseUrl: BASE_URL,
+      cookieName: "MoodleSession",
+      cookieValue: "old-cookie",
+      sesskey: "old-sess",
+      userid: 42,
+      savedAt: 1000,
+      mobileServiceEnabled: true,
+      mobileToken: { wstoken: "ws-sso", privatetoken: "private-keep", recordedAt: 1000 },
+    }, { homeDir });
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/lib/ajax/service-nologin.php")) {
+        return jsonResponse([{ error: false, data: { enablewebservices: 1, enablemobilewebservice: 1, typeoflogin: 3 } }]);
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const cdpLogin = vi.fn(async (options: CdpLoginOptions): Promise<CdpLoginResult> => {
+      const passport = new URL(options.url).searchParams.get("passport") ?? "";
+      const tokenWithoutPrivate = Buffer.from([md5Hex(`${BASE_URL}${passport}`), "ws-sso"].join(":::"), "utf8").toString("base64");
+      const cookies = [cdpCookie("MoodleSession", "new-cookie")];
+      options.onCapturedUrl?.(`moodlecli://token=${tokenWithoutPrivate}`);
+      expect(await options.isDone(cookies)).toBe(true);
+      return { cookies, browserName: "Chrome" };
+    });
+
+    await getAuthenticatedSessionWithBrowserFallback(BASE_URL, {
+      homeDir,
+      browserCookieProvider: async () => [],
+      validateSession: async () => ({ sesskey: "new-sess", userid: 42 }),
+      cdpLogin,
+      fetch: fetchImpl as unknown as typeof fetch,
+      now: () => 5000,
+      captureMobileToken: true,
+    });
+
+    expect(await readCachedSession(BASE_URL, { homeDir, now: () => 5000 })).toMatchObject({
+      cookieValue: "new-cookie",
+      mobileToken: { wstoken: "ws-sso", privatetoken: "private-keep", recordedAt: 1000 },
+    });
+  });
+
+  it("keeps a launch token captured while session validation is in flight", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-auth-inflight-"));
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/lib/ajax/service-nologin.php")) {
+        return jsonResponse([{ error: false, data: { enablewebservices: 1, enablemobilewebservice: 1, typeoflogin: 3 } }]);
+      }
+      if (url.pathname.endsWith("/admin/tool/mobile/launch.php")) {
+        return new Response("<html>no redirect</html>", { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    let current = 0;
+    let triggerLateCapture: (() => void) | undefined;
+    const cdpLogin = vi.fn(async (options: CdpLoginOptions): Promise<CdpLoginResult> => {
+      const passport = new URL(options.url).searchParams.get("passport") ?? "";
+      const lateToken = Buffer.from([md5Hex(`${BASE_URL}${passport}`), "ws-late", "private-late"].join(":::"), "utf8").toString("base64");
+      triggerLateCapture = () => options.onCapturedUrl?.(`moodlecli://token=${lateToken}`);
+      const cookies = [cdpCookie("MoodleSession", "inflight-cookie")];
+      expect(await options.isDone(cookies)).toBe(false);
+      current = 5_000;
+      expect(await options.isDone(cookies)).toBe(true);
+      return { cookies, browserName: "Chrome" };
+    });
+
+    await getAuthenticatedSessionWithBrowserFallback(BASE_URL, {
+      homeDir,
+      browserCookieProvider: async () => [],
+      validateSession: async () => {
+        triggerLateCapture?.();
+        return { sesskey: "late-sess", userid: 44 };
+      },
+      cdpLogin,
+      fetch: fetchImpl as unknown as typeof fetch,
+      now: () => current,
+      captureMobileToken: true,
+    });
+
+    expect(await readCachedSession(BASE_URL, { homeDir, now: () => current })).toMatchObject({
+      mobileToken: { wstoken: "ws-late", privatetoken: "private-late" },
+    });
+  });
+
+  it("falls back to a launch.php capture before validation when the browser emits no redirect event", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-auth-sso-fallback-"));
+    const order: string[] = [];
+    const token = Buffer.from(["site", "ws-fallback", "private-fallback"].join(":::"), "utf8").toString("base64");
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/lib/ajax/service-nologin.php")) {
+        return new Response(JSON.stringify([{
+          error: false,
+          data: { enablewebservices: 1, enablemobilewebservice: 1, typeoflogin: 3 },
+        }]), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.pathname.endsWith("/admin/tool/mobile/launch.php")) {
+        order.push("token");
+        return new Response(null, {
+          status: 302,
+          headers: { location: `moodlecli://token=${token}` },
+        });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    let current = 0;
+    const cdpLogin = vi.fn(async (options: CdpLoginOptions): Promise<CdpLoginResult> => {
+      const cookies = [cdpCookie("MoodleSession", "fallback-cookie")];
+      expect(await options.isDone(cookies)).toBe(false);
+      current = 5_000;
+      expect(await options.isDone(cookies)).toBe(true);
+      return { cookies, browserName: "Chrome" };
+    });
+
+    const session = await getAuthenticatedSessionWithBrowserFallback(BASE_URL, {
+      homeDir,
+      browserCookieProvider: async () => [],
+      validateSession: async () => {
+        order.push("validate");
+        return { sesskey: "fallback-sess", userid: 43 };
+      },
+      cdpLogin,
+      fetch: fetchImpl as unknown as typeof fetch,
+      now: () => current,
+      captureMobileToken: true,
+    });
+
+    expect(order).toEqual(["token", "validate"]);
+    expect(session).toMatchObject({ userid: 43 });
+    expect(await readCachedSession(BASE_URL, { homeDir, now: () => current })).toMatchObject({
+      mobileToken: { wstoken: "ws-fallback", privatetoken: "private-fallback" },
+    });
+  });
+
+  it("keeps the normal login page on sites whose app login is not browser-based", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-auth-app-login-"));
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/lib/ajax/service-nologin.php")) {
+        return new Response(JSON.stringify([{
+          error: false,
+          data: { enablewebservices: 1, enablemobilewebservice: 1, typeoflogin: 1 },
+        }]), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(null, { status: 200 });
+    });
+    let openedUrl = "";
+    const cdpLogin = fakeCdp([[cdpCookie("MoodleSession", "fresh-cookie")]]);
+    const captureUrl = vi.fn(async (options: CdpLoginOptions) => {
+      openedUrl = options.url;
+      return cdpLogin(options);
+    });
+
+    await getAuthenticatedSessionWithBrowserFallback(BASE_URL, {
+      homeDir,
+      browserCookieProvider: async () => [],
+      validateSession: async () => ({ sesskey: "sess", userid: 9 }),
+      cdpLogin: captureUrl,
+      fetch: fetchImpl as unknown as typeof fetch,
+      captureMobileToken: true,
+    });
+
+    expect(new URL(openedUrl).pathname).toBe("/login/index.php");
   });
 
   it("drives the browser when the cookie-store read stalls instead of blocking on it", async () => {
@@ -528,7 +767,7 @@ describe("config and session cache", () => {
     // The useless stored token must not suppress fetching a real one.
     expect(launch).toHaveBeenCalled();
     const cached = await readCachedSession(BASE_URL, { homeDir, now });
-    expect(cached?.mobileToken).toEqual({ wstoken: "ws-new", privatetoken: "private-new" });
+    expect(cached?.mobileToken).toEqual({ wstoken: "ws-new", privatetoken: "private-new", recordedAt: now() });
   });
 
   it("detects an instance without the mobile service, caches it, and stops retrying", async () => {
@@ -614,10 +853,10 @@ describe("config and session cache", () => {
     expect(browserCookieProvider).not.toHaveBeenCalled();
   });
 
-  it("preserves mobile credentials when a normal user command updates the cache", async () => {
+  it("preserves mobile credentials and cookieSource when a normal user command updates the cache", async () => {
     const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-token-user-"));
     const mobileToken = { wstoken: "ws", privatetoken: "private" };
-    await writeCachedSession({ baseUrl: BASE_URL, cookieName: "MoodleSession", cookieValue: "cookie", sesskey: "sess", userid: 7, savedAt: 1000, mobileToken, mobileServiceEnabled: true }, { homeDir });
+    await writeCachedSession({ baseUrl: BASE_URL, cookieName: "MoodleSession", cookieSource: "cdp", cookieValue: "cookie", sesskey: "sess", userid: 7, savedAt: 1000, mobileToken, mobileServiceEnabled: true }, { homeDir });
     const client = await createMoodleClient(BASE_URL, {
       homeDir, now: () => 1000, env: {},
       fetchImpl: async () => jsonResponse([{ error: false, data: { userid: 7, username: "alice", fullname: "Alice", siteurl: BASE_URL } }]),
@@ -625,7 +864,7 @@ describe("config and session cache", () => {
 
     await client.getSiteInfo();
 
-    expect(await readCachedSession(BASE_URL, { homeDir, now: () => 1000 })).toMatchObject({ mobileToken, mobileServiceEnabled: true });
+    expect(await readCachedSession(BASE_URL, { homeDir, now: () => 1000 })).toMatchObject({ cookieSource: "cdp", mobileToken, mobileServiceEnabled: true });
   });
 
   it("does not carry another account's mobile credentials into a client snapshot", async () => {
@@ -671,7 +910,10 @@ describe("config and session cache", () => {
     expect(mintCalls).toBe(1);
     expect(ajaxCalls).toBe(2);
     expect(browserCookieProvider).not.toHaveBeenCalled();
-    expect(await readCachedSession(BASE_URL, { homeDir, now: () => 1000 })).toMatchObject({ cookieValue: "new-cookie", mobileToken });
+    expect(await readCachedSession(BASE_URL, { homeDir, now: () => 1000 })).toMatchObject({
+      cookieValue: "new-cookie",
+      mobileToken: { ...mobileToken, recordedAt: 1000 },
+    });
   });
 
   it("retains renewal credentials across failed reauthentication without reusing the invalid cookie", async () => {
@@ -761,6 +1003,542 @@ describe("config and session cache", () => {
     expect(ajaxCalls).toBe(2);
     expect(browserCookieProvider).toHaveBeenCalledTimes(1);
     expect((await readCachedSession(BASE_URL, { homeDir, now: () => 1000 }))?.cookieValue).toBe("fresh-cookie");
+  });
+});
+
+function nativeAuthFetch(options: {
+  token?: unknown;
+  siteInfo?: unknown;
+  mintKey?: unknown;
+  validationUserid?: number;
+  sessionCookie?: string;
+} = {}) {
+  const siteUrl = BASE_URL;
+  const cookie = options.sessionCookie ?? "native-cookie";
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/login/token.php")) {
+      return jsonResponse(options.token ?? { token: "ws-token", privatetoken: "private-token" });
+    }
+    if (url.pathname.endsWith("/webservice/rest/server.php")) {
+      const fn = url.searchParams.get("wsfunction");
+      if (fn === "core_webservice_get_site_info") {
+        return jsonResponse(options.siteInfo ?? {
+          userid: 42,
+          username: "alice",
+          fullname: "Alice Smith",
+          sitename: "Campus",
+          siteurl: siteUrl,
+          lang: "en",
+        });
+      }
+      if (fn === "tool_mobile_get_autologin_key") {
+        return jsonResponse(options.mintKey ?? {
+          key: "login-key",
+          autologinurl: `${siteUrl}/admin/tool/mobile/autologin.php`,
+        });
+      }
+    }
+    if (url.pathname.endsWith("/admin/tool/mobile/autologin.php")) {
+      return new Response(null, {
+        status: 303,
+        headers: { location: `${url.origin}/my/`, "set-cookie": `MoodleSession=${cookie}; path=/; HttpOnly` },
+      });
+    }
+    if (url.pathname.endsWith("/my/")) {
+      expect(new Headers(init?.headers).get("cookie")).toBe(`MoodleSession=${cookie}`);
+      return new Response(
+        `<script>M.cfg = {"sesskey":"native-sess","userid":${options.validationUserid ?? 42}};</script>`,
+        { status: 200, headers: { "content-type": "text/html" } },
+      );
+    }
+    throw new Error(`unexpected ${url}`);
+  }) as unknown as typeof fetch;
+}
+
+describe("native mobile-credential login", () => {
+  it("logs in, mints a session cookie, and caches the durable renewal token", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-login-"));
+    const fetchImpl = nativeAuthFetch();
+    const session = await authenticateWithNativeCredentials(BASE_URL, "alice", "secret", {
+      homeDir,
+      fetch: fetchImpl,
+      now: () => 1234,
+    });
+
+    expect(session).toMatchObject({
+      baseUrl: BASE_URL,
+      userid: 42,
+      sesskey: "native-sess",
+      cookie: { name: "MoodleSession", value: "native-cookie", source: "mobile-token" },
+      fromCache: false,
+    });
+    const cached = await readCachedSession(BASE_URL, { homeDir, now: () => 1234 });
+    expect(cached).toMatchObject({
+      baseUrl: BASE_URL,
+      cookieName: "MoodleSession",
+      cookieValue: "native-cookie",
+      cookieSource: "mobile-token",
+      sesskey: "native-sess",
+      userid: 42,
+      savedAt: 1234,
+      mobileToken: { wstoken: "ws-token", privatetoken: "private-token", recordedAt: 1234 },
+      mobileServiceEnabled: true,
+      user: {
+        userid: 42,
+        username: "alice",
+        fullname: "Alice Smith",
+        sitename: "Campus",
+        siteurl: BASE_URL,
+        lang: "en",
+      },
+    });
+  });
+
+  it("sets up unattended renewal after native login", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-renew-"));
+    await authenticateWithNativeCredentials(BASE_URL, "alice", "secret", {
+      homeDir,
+      fetch: nativeAuthFetch(),
+    });
+    // Simulate the cached session cookie having expired before the next invocation.
+    const cached = await readCachedSession(BASE_URL, { homeDir });
+    const tokenRecordedAt = cached?.mobileToken?.recordedAt;
+    expect(typeof tokenRecordedAt).toBe("number");
+    await writeCachedSession({ ...cached!, cookieInvalidated: true, savedAt: 0 }, { homeDir });
+
+    const renewalFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/login/token.php")) throw new Error("must not submit credentials again");
+      if (url.pathname.endsWith("/webservice/rest/server.php")) {
+        expect(url.searchParams.get("wsfunction")).toBe("tool_mobile_get_autologin_key");
+        expect(url.searchParams.has("wstoken")).toBe(false);
+        const body = new URLSearchParams(String(init?.body));
+        expect(body.get("wstoken")).toBe("ws-token");
+        expect(body.get("privatetoken")).toBe("private-token");
+        return jsonResponse({ key: "fresh-key", autologinurl: `${BASE_URL}/admin/tool/mobile/autologin.php` });
+      }
+      if (url.pathname.endsWith("/admin/tool/mobile/autologin.php")) {
+        expect(url.searchParams.get("userid")).toBe("42");
+        expect(url.searchParams.get("key")).toBe("fresh-key");
+        return new Response(null, {
+          status: 303,
+          headers: { location: `${BASE_URL}/my/`, "set-cookie": "MoodleSession=renewed-cookie; path=/; HttpOnly" },
+        });
+      }
+      if (url.pathname.endsWith("/my/")) {
+        expect(new Headers(init?.headers).get("cookie")).toBe("MoodleSession=renewed-cookie");
+        return new Response(
+          '<script>M.cfg = {"sesskey":"renewed-sess","userid":42};</script>',
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const browserCookieProvider = vi.fn(async () => []);
+
+    const session = await getAuthenticatedSession(BASE_URL, {
+      homeDir,
+      now: () => 48 * 60 * 60 * 1000,
+      fetch: renewalFetch as unknown as typeof fetch,
+      browserCookieProvider,
+    });
+
+    expect(session).toMatchObject({
+      userid: 42,
+      sesskey: "renewed-sess",
+      cookie: { value: "renewed-cookie", source: "mobile-token" },
+    });
+    expect(browserCookieProvider).not.toHaveBeenCalled();
+    expect(await readCachedSession(BASE_URL, { homeDir, now: () => 48 * 60 * 60 * 1000 })).toMatchObject({
+      cookieValue: "renewed-cookie",
+      cookieSource: "mobile-token",
+      mobileToken: { wstoken: "ws-token", privatetoken: "private-token", recordedAt: tokenRecordedAt },
+      mobileServiceEnabled: true,
+    });
+  });
+
+  it("refuses an account without a private token before attempting renewal", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-noprivate-"));
+    const fetchImpl = nativeAuthFetch({ token: { token: "ws-token", privatetoken: null } });
+    const error = await authenticateWithNativeCredentials(BASE_URL, "alice", "secret", {
+      homeDir,
+      fetch: fetchImpl,
+    }).then(() => null, (caught: Error & { hint?: string }) => caught);
+
+    expect(error?.message).toMatch(/private token/);
+    expect(error?.hint).toContain("HTTPS");
+    expect(error?.hint).toContain("non-admin");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(await readCachedSession(BASE_URL, { homeDir })).toBeNull();
+  });
+
+  it("maps invalid credentials without leaking them", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-bad-"));
+    const fetchImpl = nativeAuthFetch({
+      token: { error: "Invalid login, please try again", errorcode: "invalidlogin" },
+    });
+    const error = await authenticateWithNativeCredentials(BASE_URL, "alice", "wrong-secret", {
+      homeDir,
+      fetch: fetchImpl,
+    }).then(() => null, (caught: Error & { hint?: string }) => caught);
+
+    expect(error?.message).toContain("Invalid login");
+    expect(error?.hint).toContain("username and password");
+    expect(error?.message).not.toContain("wrong-secret");
+    expect(await readCachedSession(BASE_URL, { homeDir })).toBeNull();
+  });
+
+  it("surfaces the autologin lockout so the user knows to wait", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-lockout-"));
+    const fetchImpl = nativeAuthFetch({
+      mintKey: { exception: "moodle_exception", errorcode: "autologinkeygenerationlockout" },
+    });
+    const error = await authenticateWithNativeCredentials(BASE_URL, "alice", "secret", {
+      homeDir,
+      fetch: fetchImpl,
+    }).then(() => null, (caught: Error & { hint?: string }) => caught);
+
+    expect(error?.message).toContain("six minutes");
+    expect(error?.hint).toContain("six minutes");
+    expect(await readCachedSession(BASE_URL, { homeDir })).toBeNull();
+  });
+
+  it("rejects a minted session that belongs to a different userid", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-mismatch-"));
+    const fetchImpl = nativeAuthFetch({ validationUserid: 99 });
+    const error = await authenticateWithNativeCredentials(BASE_URL, "alice", "secret", {
+      homeDir,
+      fetch: fetchImpl,
+    }).then(() => null, (caught: Error & { hint?: string }) => caught);
+
+    expect(error?.message).toContain("userid 42");
+    expect(await readCachedSession(BASE_URL, { homeDir })).toBeNull();
+  });
+
+  it("rejects plaintext HTTP and classifies transport errors as network", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-net-"));
+    const noFetch = vi.fn();
+    const httpError = await authenticateWithNativeCredentials("http://school.example.edu", "alice", "secret", {
+      homeDir,
+      fetch: noFetch as unknown as typeof fetch,
+    }).then(() => null, (caught: Error & { code?: string; hint?: string }) => caught);
+    expect(httpError?.code).toBe("auth");
+    expect(httpError?.hint).toContain("HTTPS");
+    expect(noFetch).not.toHaveBeenCalled();
+
+    const downFetch = vi.fn(async () => { throw new TypeError("fetch failed"); });
+    const netError = await authenticateWithNativeCredentials(BASE_URL, "alice", "secret", {
+      homeDir,
+      fetch: downFetch as unknown as typeof fetch,
+    }).then(() => null, (caught: Error & { code?: string; hint?: string }) => caught);
+    expect(netError?.code).toBe("network");
+    expect(netError?.hint).toContain("VPN");
+  });
+
+  it("keeps the resolved www host after a requirecorrectaccess retry", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-www-"));
+    const requested: string[] = [];
+    const baseFetch = nativeAuthFetch();
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requested.push(url);
+      if (new URL(url).hostname === "school.example.edu") {
+        return jsonResponse({ error: "Wrong host", errorcode: "requirecorrectaccess" });
+      }
+      return baseFetch(input, init);
+    }) as unknown as typeof fetch;
+
+    const session = await authenticateWithNativeCredentials(BASE_URL, "alice", "secret", {
+      homeDir,
+      fetch: fetchImpl,
+    });
+
+    const resolved = "https://www.school.example.edu";
+    expect(session.baseUrl).toBe(resolved);
+    expect(requested[0]).toBe(`${BASE_URL}/login/token.php`);
+    expect(requested.slice(1).every((url) => new URL(url).hostname === "www.school.example.edu")).toBe(true);
+    expect(await readCachedSession(resolved, { homeDir })).toMatchObject({
+      baseUrl: resolved,
+      cookieValue: "native-cookie",
+      mobileToken: { wstoken: "ws-token", privatetoken: "private-token" },
+    });
+  });
+});
+
+describe("auth login --native CLI", () => {
+  function fakeTty() {
+    const stream = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    stream.isTTY = true;
+    stream.isRaw = false;
+    stream.setRawMode = (value: boolean) => {
+      stream.isRaw = value;
+      return stream;
+    };
+    stream.resume = () => stream;
+    stream.pause = () => stream;
+    return stream as unknown as NodeJS.ReadStream;
+  }
+
+  it("uses credentials from the environment and reports only non-secret fields", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-cli-env-"));
+    const fetchImpl = nativeAuthFetch();
+    const stdout = buffer();
+    const stderr = buffer();
+    const code = await runCli(["node", "moodle", "auth", "login", "--native", "--json"], {
+      homeDir,
+      env: {
+        [ENV_MOODLE_BASE_URL]: BASE_URL,
+        [ENV_MOODLE_USERNAME]: "alice",
+        [ENV_MOODLE_PASSWORD]: "secret",
+      },
+      fetchImpl,
+      stdin: { isTTY: false } as NodeJS.ReadStream,
+      stdout,
+      stderr,
+    });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout.text())).toEqual({
+      base_url: BASE_URL,
+      userid: 42,
+      cookie_source: "mobile-token",
+    });
+    for (const text of [stdout.text(), stderr.text()]) {
+      expect(text).not.toContain("secret");
+      expect(text).not.toContain("ws-token");
+      expect(text).not.toContain("private-token");
+    }
+    const tokenCall = vi.mocked(fetchImpl).mock.calls.find(([input]) => String(input).includes("/login/token.php"));
+    const body = new URLSearchParams(String(tokenCall?.[1]?.body));
+    expect(body.get("username")).toBe("alice");
+    expect(body.get("password")).toBe("secret");
+  });
+
+  it("reads piped username and password without trimming the password", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-cli-pipe-"));
+    const stdout = buffer();
+    const stderr = buffer();
+    const baseFetch = nativeAuthFetch();
+    let seenPassword: string | null = null;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/login/token.php")) {
+        const body = new URLSearchParams(String(init?.body));
+        expect(body.get("username")).toBe("alice");
+        seenPassword = body.get("password");
+      }
+      return (baseFetch as unknown as typeof fetch)(input, init);
+    });
+    const stdin = {
+      isTTY: false,
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(" alice \n secret value \n");
+      },
+    } as unknown as NodeJS.ReadStream;
+
+    const code = await runCli(["node", "moodle", "auth", "login", "--native", "--json"], {
+      homeDir,
+      env: { [ENV_MOODLE_BASE_URL]: BASE_URL },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      stdin,
+      stdout,
+      stderr,
+    });
+
+    expect(code).toBe(0);
+    expect(seenPassword).toBe(" secret value ");
+    expect(stdout.text()).not.toContain("secret value");
+  });
+
+  it("prompts in a terminal without echoing either credential", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-cli-tty-"));
+    const input = fakeTty();
+    const stderrChunks: string[] = [];
+    const stderr = {
+      write(chunk: string | Uint8Array) {
+        const text = String(chunk);
+        stderrChunks.push(text);
+        if (text.includes("Moodle username: ")) queueMicrotask(() => input.emit("data", Buffer.from("alice\r")));
+        if (text.includes("Moodle password: ")) queueMicrotask(() => input.emit("data", Buffer.from("s3cr3t\r")));
+        return true;
+      },
+    } as unknown as NodeJS.WritableStream;
+    const stdout = buffer();
+    const baseFetch = nativeAuthFetch();
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (String(url).includes("/login/token.php")) {
+        const body = new URLSearchParams(String(init?.body));
+        expect(body.get("username")).toBe("alice");
+        expect(body.get("password")).toBe("s3cr3t");
+      }
+      return (baseFetch as unknown as typeof fetch)(url, init);
+    });
+
+    const code = await runCli(["node", "moodle", "auth", "login", "--native", "--json"], {
+      homeDir,
+      env: { [ENV_MOODLE_BASE_URL]: BASE_URL },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      stdin: input,
+      stdout,
+      stderr,
+    });
+
+    expect(code).toBe(0);
+    const stderrText = stderrChunks.join("");
+    expect(stderrText).toContain("Moodle username: ");
+    expect(stderrText).toContain("Moodle password: ");
+    expect(stderrText).not.toContain("alice");
+    expect(stderrText).not.toContain("s3cr3t");
+    expect(stdout.text()).not.toContain("s3cr3t");
+  });
+
+  it("fails with a credential hint when none are provided", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-cli-missing-"));
+    const stdout = buffer();
+    const stderr = buffer();
+    const fetchImpl = vi.fn();
+    const stdin = {
+      isTTY: false,
+      async *[Symbol.asyncIterator]() {
+        // no input supplied
+      },
+    } as unknown as NodeJS.ReadStream;
+
+    const code = await runCli(["node", "moodle", "auth", "login", "--native", "--json"], {
+      homeDir,
+      env: { [ENV_MOODLE_BASE_URL]: BASE_URL },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      stdin,
+      stdout,
+      stderr,
+    });
+
+    expect(code).toBe(3);
+    const error = JSON.parse(stderr.text());
+    expect(error).toMatchObject({ ok: false, error: { code: "auth" } });
+    expect(error.error.message).toContain("Username and password are required");
+    expect(error.error.hint).toContain("MOODLE_USERNAME");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("rejects combining --paste and --native", async () => {
+    const stdout = buffer();
+    const stderr = buffer();
+    const fetchImpl = vi.fn();
+    const code = await runCli(["node", "moodle", "auth", "login", "--paste", "--native", "--json"], {
+      homeDir: await mkdtemp(join(tmpdir(), "moodle-cli-native-cli-both-")),
+      env: { [ENV_MOODLE_BASE_URL]: BASE_URL },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      stdin: { isTTY: false } as NodeJS.ReadStream,
+      stdout,
+      stderr,
+    });
+
+    expect(code).toBe(2);
+    expect(JSON.parse(stderr.text())).toMatchObject({ error: { code: "usage" } });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("updates saved config base_url after a requirecorrectaccess www toggle so subsequent commands hit the cache", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-cli-www-"));
+    await saveBaseUrl(BASE_URL, { homeDir, env: {} });
+    const baseFetch = nativeAuthFetch();
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).hostname === "school.example.edu") {
+        return jsonResponse({ error: "Wrong host", errorcode: "requirecorrectaccess" });
+      }
+      return baseFetch(input, init);
+    }) as unknown as typeof fetch;
+    const stdout = buffer();
+    const stderr = buffer();
+
+    const code = await runCli(["node", "moodle", "auth", "login", "--native", "--json"], {
+      homeDir,
+      env: {
+        [ENV_MOODLE_USERNAME]: "alice",
+        [ENV_MOODLE_PASSWORD]: "secret",
+      },
+      fetchImpl,
+      stdin: { isTTY: false } as NodeJS.ReadStream,
+      stdout,
+      stderr,
+    });
+
+    const resolved = "https://www.school.example.edu";
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout.text())).toMatchObject({
+      base_url: resolved,
+      userid: 42,
+      cookie_source: "mobile-token",
+    });
+    expect((await loadConfig({ homeDir, env: {} })).baseUrl).toBe(resolved);
+    expect(await readCachedSession(resolved, { homeDir })).toMatchObject({
+      baseUrl: resolved,
+      cookieValue: "native-cookie",
+      mobileToken: { wstoken: "ws-token", privatetoken: "private-token" },
+    });
+  });
+
+  it("reports overridden_by when MOODLE_BASE_URL differs from a requirecorrectaccess www host", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-cli-www-env-"));
+    const baseFetch = nativeAuthFetch();
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).hostname === "school.example.edu") {
+        return jsonResponse({ error: "Wrong host", errorcode: "requirecorrectaccess" });
+      }
+      return baseFetch(input, init);
+    }) as unknown as typeof fetch;
+    const stdout = buffer();
+    const stderr = buffer();
+
+    const code = await runCli(["node", "moodle", "auth", "login", "--native", "--json"], {
+      homeDir,
+      env: {
+        [ENV_MOODLE_BASE_URL]: BASE_URL,
+        [ENV_MOODLE_USERNAME]: "alice",
+        [ENV_MOODLE_PASSWORD]: "secret",
+      },
+      fetchImpl,
+      stdin: { isTTY: false } as NodeJS.ReadStream,
+      stdout,
+      stderr,
+    });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout.text())).toMatchObject({
+      base_url: "https://www.school.example.edu",
+      overridden_by: ENV_MOODLE_BASE_URL,
+    });
+  });
+
+  it("redacts credentials in authentication failures", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-native-cli-redact-"));
+    const stdout = buffer();
+    const stderr = buffer();
+    const fetchImpl = nativeAuthFetch({
+      token: { error: "Invalid login, please try again", errorcode: "invalidlogin" },
+    });
+    const code = await runCli(["node", "moodle", "auth", "login", "--native", "--json"], {
+      homeDir,
+      env: {
+        [ENV_MOODLE_BASE_URL]: BASE_URL,
+        [ENV_MOODLE_USERNAME]: "alice",
+        [ENV_MOODLE_PASSWORD]: "top-secret-password",
+      },
+      fetchImpl,
+      stdin: { isTTY: false } as NodeJS.ReadStream,
+      stdout,
+      stderr,
+    });
+
+    expect(code).toBe(3);
+    expect(stdout.text()).toBe("");
+    expect(stderr.text()).not.toContain("top-secret-password");
+    expect(stderr.text()).not.toContain("alice");
+    expect(JSON.parse(stderr.text())).toMatchObject({
+      ok: false,
+      error: { code: "auth" },
+    });
   });
 });
 

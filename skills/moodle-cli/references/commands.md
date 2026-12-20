@@ -57,10 +57,10 @@ Generated from `moodle commands --json` for version 0.14.0.
 | `moodle completion` | Print shell completion for zsh, bash or fish. | <shell> |  | no |
 | `moodle uninstall` | Remove local background jobs; optionally remove the selected Worker and configuration. |  | --remote<br>--purge | yes |
 | `moodle auth` | Session and keepalive utilities. |  |  | no |
-| `moodle auth status` | Show cached session freshness and keepalive state. |  |  | no |
+| `moodle auth status` | Show cached session lifetime, renewal-token details and keepalive state. |  |  | no |
 | `moodle auth site` | Find the Moodle site from any page address and save it; with no address, show the saved one. | [address] |  | no |
-| `moodle auth login` | Sign in through a browser the CLI controls, then capture the session. |  | --paste<br>--okta<br>--no-okta | no |
-| `moodle auth keepalive` | Renew the Moodle session once; used by the background keepalive agent. |  | --no-renew | no |
+| `moodle auth login` | Sign in through a browser or mobile-app credentials, then capture the session. |  | --paste<br>--native<br>--okta<br>--no-okta | no |
+| `moodle auth keepalive` | Renew the Moodle session now; normal commands otherwise renew lazily on expiry. |  | --no-renew | no |
 | `moodle auth keepalive install` | Install a macOS launch agent that renews the session periodically. |  | --interval <minutes> | yes |
 | `moodle auth keepalive uninstall` | Remove the keepalive launch agent. |  |  | yes |
 | `moodle auth keepalive status` | Show whether the keepalive launch agent is installed. |  |  | no |

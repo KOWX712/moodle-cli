@@ -7,12 +7,14 @@ import {
   ENV_MOODLE_TOKEN,
   ENV_MOODLE_SESSION,
   LOGIN_PATH,
+  MOBILE_URL_SCHEME,
   MOODLE_SESSION_COOKIE_PREFIX,
 } from "./constants.js";
 import type { CookieStore } from "./cookie-stores.js";
 import type { CdpCookie, CdpLoginOptions, CdpLoginResult } from "./cdp-login.js";
-import type { MobileToken } from "./mobile-login-core.js";
-import { AuthError, asNetworkError } from "./errors.js";
+import type { MobileSiteInfo, MobileToken } from "./mobile-login-core.js";
+import type { UserInfo } from "./models.js";
+import { AuthError, CliError, asNetworkError } from "./errors.js";
 import { clearFileReadCache } from "./read-cache.js";
 import {
   deleteCachedSession,
@@ -83,6 +85,12 @@ export interface BrowserLoginOptions extends AuthOptions {
 // Enough for a user to approve a Keychain prompt, short enough that a wedged
 // store read hands off to the browser without an awkward wait.
 const COOKIE_STORE_TIMEOUT_MS = 8_000;
+
+// The browser's own launch.php redirect carries the private token, but the
+// session cookie can change a poll before that navigation lands. Give it time
+// before falling back to a server-side launch request, because validating
+// first renders a Moodle page and clears `justloggedin`.
+const LAUNCH_TOKEN_GRACE_MS = 5_000;
 
 /** Resolve with the promise, or with `onTimeout()` after `ms`, whichever is first. */
 function withTimeoutValue<T>(promise: Promise<T>, ms: number, onTimeout: () => T): Promise<T> {
@@ -255,9 +263,40 @@ async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promi
   const validate = options.validateSession ?? validateSessionWithFetch(options);
   const cdp = options.cdpLogin ? null : await import("./cdp-login.js");
   const runCdp = options.cdpLogin ?? cdp!.loginWithCdp;
-  const url = loginUrl(baseUrl);
-  let resolved: { cookie: MoodleSessionCookie; context: SessionValidation } | null = null;
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  let url = loginUrl(baseUrl);
+  let launchLogin = false;
+  let customLaunchUrl: string | undefined;
+  let parseCapturedLaunchToken: ((location: string) => MobileToken | null) | null = null;
+  let capturedLaunchToken: MobileToken | undefined;
+  if (options.captureMobileToken) {
+    // Browser/embedded SSO sites route sign-in through launch.php in the app;
+    // start there so the post-SSO redirect returns the mobile token before any
+    // rendered Moodle page can consume `justloggedin`.
+    const { mobileLaunchUrl, parseLaunchToken, randomPassport, readSiteAuthProfile } = await import("./mobile-login-core.js");
+    const profile = await readSiteAuthProfile(baseUrl, fetchImpl).catch(() => null);
+    if (profile?.mobileService && (profile.appLogin === "browser" || profile.appLogin === "embedded")) {
+      const passport = randomPassport();
+      customLaunchUrl = profile.launchUrl;
+      url = mobileLaunchUrl(baseUrl, passport, MOBILE_URL_SCHEME, customLaunchUrl);
+      launchLogin = true;
+      const siteUrls = [baseUrl, ...(profile.siteUrl ? [profile.siteUrl] : [])];
+      parseCapturedLaunchToken = (location) => parseLaunchToken(location, { siteUrls, passport });
+    }
+  }
+  const captureLaunchToken = (launchedUrl: string): void => {
+    const token = parseCapturedLaunchToken?.(launchedUrl);
+    if (!token) return;
+    // Keep the complete capture if a later redirect omits the private token.
+    if (!capturedLaunchToken || (!capturedLaunchToken.privatetoken && token.privatetoken)) {
+      capturedLaunchToken = token;
+    }
+  };
+  let resolved: { cookie: MoodleSessionCookie; context: SessionValidation; mobileToken?: MobileToken } | null = null;
   let lastChecked = "";
+  let processedCookie = "";
+  let cookieFirstSeenAt = 0;
+  const now = options.now ?? Date.now;
 
   try {
     await runCdp({
@@ -266,15 +305,54 @@ async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promi
       homeDir: options.homeDir,
       platform: options.platform,
       env: options.env,
+      ...(launchLogin
+        ? {
+            captureUrlPrefix: `${MOBILE_URL_SCHEME}://`,
+            onCapturedUrl: captureLaunchToken,
+            freshLogin: { origin: new URL(baseUrl).origin, siteRoot: baseUrl },
+          }
+        : {}),
       onOpened: () => options.onBrowserOpened?.(url),
       isDone: async (cookies) => {
         if (resolved) return true;
         const top = matchingMoodleSessionCookies(cookies.map(toSessionCookie), baseUrl)[0];
-        if (!top || top.value === lastChecked) return false;
-        lastChecked = top.value;
+        if (!top) return false;
+        if (top.value !== lastChecked) {
+          lastChecked = top.value;
+          cookieFirstSeenAt = now();
+        }
+        if (top.value === processedCookie) return false;
+        let mobileToken: MobileToken | undefined;
+        if (launchLogin) {
+          if (capturedLaunchToken) {
+            // The browser's own post-login redirect to launch.php already
+            // carried the token, including the private token while
+            // `justloggedin` was still set.
+            mobileToken = capturedLaunchToken;
+          } else {
+            // Wait for that redirect before validating: /my/ renders a Moodle
+            // page and clears `justloggedin`, after which launch.php omits the
+            // private token for a token that already existed (for example from
+            // the app).
+            if (now() - cookieFirstSeenAt < LAUNCH_TOKEN_GRACE_MS) return false;
+            // The redirect event can still be missed (for example a site that
+            // loses wantsurl across SSO), so try the server-side launch
+            // endpoint before validation renders a page.
+            const { fetchMobileToken } = await import("./mobile-login-core.js");
+            mobileToken = await fetchMobileToken(baseUrl, top, fetchImpl, customLaunchUrl).catch(() => null) ?? undefined;
+          }
+        }
+        processedCookie = top.value;
         const context = await validate(baseUrl, top);
         if (context) {
-          resolved = { cookie: top, context };
+          // Re-check capturedLaunchToken after awaiting fetch/validation so a
+          // browser redirect that landed mid-flight is never dropped.
+          const finalToken = capturedLaunchToken?.privatetoken
+            ? capturedLaunchToken
+            : mobileToken?.privatetoken
+              ? mobileToken
+              : capturedLaunchToken ?? mobileToken;
+          resolved = { cookie: top, context, ...(finalToken ? { mobileToken: finalToken } : {}) };
           return true;
         }
         return false;
@@ -288,11 +366,14 @@ async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promi
     throw error;
   }
 
-  const session = resolved as { cookie: MoodleSessionCookie; context: SessionValidation } | null;
+  const session = resolved as { cookie: MoodleSessionCookie; context: SessionValidation; mobileToken?: MobileToken } | null;
   if (!session) {
     throw new AuthError(`Sign-in did not complete for ${baseUrl}.`, `Run: moodle auth login`);
   }
-  await refreshSessionCache(baseUrl, session.cookie, session.context, { ...options, noCache: false });
+  await refreshSessionCache(baseUrl, session.cookie, session.context, { ...options, noCache: false }, {
+    ...(session.mobileToken ? { mobileToken: session.mobileToken } : {}),
+    ...(launchLogin ? { mobileServiceEnabled: true } : {}),
+  });
   return { baseUrl, cookie: session.cookie, ...session.context, fromCache: false };
 }
 
@@ -344,6 +425,146 @@ export function pastedCookieHint(baseUrl: string): string {
     'In the Network tab, right-click any request to the site and choose "Copy as cURL", then paste the whole command.',
     `Copying the ${MOODLE_SESSION_COOKIE_PREFIX} value from Application (or Storage) > Cookies works too.`,
   ].join("\n");
+}
+
+/**
+ * Sign in with Moodle's own app credentials (`/login/token.php`), trade the
+ * durable Web Service token for a MoodleSession cookie through the mobile
+ * autologin endpoints, and cache both. The stored private token lets later
+ * commands mint a fresh cookie with no browser whenever the session expires.
+ */
+export async function authenticateWithNativeCredentials(
+  baseUrl: string,
+  username: string,
+  password: string,
+  options: AuthOptions = {},
+): Promise<AuthenticatedSession> {
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  if (!fetchImpl) {
+    throw new AuthError("fetch is not available in this runtime.", authFailureHint(baseUrl));
+  }
+  const {
+    fetchMobileSiteInfo,
+    loginWithMobileCredentials,
+    mintSessionFromMobileToken,
+    MobileLoginError,
+  } = await import("./mobile-login-core.js");
+  const fail = (site: string, error: unknown): Error => nativeLoginError(site, error, MobileLoginError);
+  let login: Awaited<ReturnType<typeof loginWithMobileCredentials>>;
+  try {
+    login = await loginWithMobileCredentials(baseUrl, username, password, fetchImpl);
+  } catch (error) {
+    throw fail(baseUrl, error);
+  }
+  if (!login.token.privatetoken) {
+    throw new AuthError(
+      "Moodle did not return a private token for this account.",
+      "Native session renewal needs HTTPS and a non-admin account. Run `moodle auth login` in a browser or `moodle auth login --paste` instead.",
+    );
+  }
+  // `requirecorrectaccess` may have switched www on the login request; everything
+  // after that (site info, autologin, validation, cache) must use the same host.
+  const resolvedBaseUrl = login.siteUrl;
+  let info: MobileSiteInfo;
+  try {
+    info = await fetchMobileSiteInfo(resolvedBaseUrl, login.token.wstoken, fetchImpl);
+  } catch (error) {
+    throw fail(resolvedBaseUrl, error);
+  }
+  let minted: Awaited<ReturnType<typeof mintSessionFromMobileToken>>;
+  try {
+    minted = await mintSessionFromMobileToken(resolvedBaseUrl, info.userid, login.token, fetchImpl, { strict: true });
+  } catch (error) {
+    throw fail(resolvedBaseUrl, error);
+  }
+  if (!minted) {
+    throw new AuthError("Moodle did not issue a session cookie from the mobile token.", nativeLoginHint(resolvedBaseUrl));
+  }
+  const cookie: MoodleSessionCookie = { name: minted.cookie.name, value: minted.cookie.value, source: minted.cookie.source };
+  const validate = options.validateSession ?? validateSessionWithFetch(options);
+  const context = await validate(resolvedBaseUrl, cookie);
+  // The autologin cookie must belong to the account whose token was just issued.
+  if (!context || context.userid === 0 || context.userid !== info.userid) {
+    throw new AuthError(
+      `The native login did not produce a session for userid ${info.userid} at ${resolvedBaseUrl}.`,
+      "Run `moodle auth login` in a browser instead.",
+    );
+  }
+  const user = userInfoFromMobileSite(info, resolvedBaseUrl);
+  await refreshSessionCache(resolvedBaseUrl, cookie, context, { ...options, noCache: false }, {
+    mobileToken: login.token,
+    mobileServiceEnabled: true,
+    ...(user ? { user } : {}),
+  });
+  return { baseUrl: resolvedBaseUrl, cookie, ...context, fromCache: false };
+}
+
+function userInfoFromMobileSite(info: MobileSiteInfo, siteUrl: string): UserInfo | null {
+  if (!info.username || !info.fullname || !info.sitename) return null;
+  return {
+    userid: info.userid,
+    username: info.username,
+    fullname: info.fullname,
+    sitename: info.sitename,
+    siteurl: info.siteurl ?? siteUrl,
+    ...(info.lang ? { lang: info.lang } : {}),
+  };
+}
+
+function nativeLoginError(
+  baseUrl: string,
+  error: unknown,
+  MobileLoginErrorClass: typeof import("./mobile-login-core.js").MobileLoginError,
+): Error {
+  if (error instanceof AuthError) return error;
+  const network = asNetworkError(error);
+  if (network) return network;
+  if (error instanceof MobileLoginErrorClass) {
+    if (error.code === "network") {
+      return new CliError("network", error.message, nativeLoginHint(baseUrl, "network"));
+    }
+    return new AuthError(`Native login failed: ${error.message}`, nativeLoginHint(baseUrl, error.code));
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return new AuthError(`Native login failed: ${message}`, nativeLoginHint(baseUrl));
+}
+
+function nativeLoginHint(baseUrl: string, code?: string): string {
+  switch (code) {
+    case "httpsrequired":
+      return "Moodle only issues a renewal private token over HTTPS, and credentials are not sent over plain HTTP. Use an https:// site URL, or run `moodle auth login` or `moodle auth login --paste`.";
+    case "invalidlogin":
+      return "Check the username and password. For an SSO-only site, run `moodle auth login` in a browser.";
+    case "servicenotavailable":
+    case "enablewsdescription":
+    case "apprequired":
+      return "The Moodle mobile service is not available for this site or account. Run `moodle auth login` in a browser or `moodle auth login --paste`.";
+    case "requirecorrectaccess":
+      return `Moodle is served from another address. Run \`moodle auth site ${baseUrl}\` or set MOODLE_BASE_URL to the address shown in your browser.`;
+    case "redirect":
+      return `The login request was redirected. Run \`moodle auth site ${baseUrl}\` to find the Moodle address.`;
+    case "usernotconfirmed":
+      return "Ask your Moodle administrator to confirm the account.";
+    case "passwordisexpired":
+    case "forcepasswordchangenotice":
+      return "Change your Moodle password in a browser, then run the command again.";
+    case "sitemaintenance":
+      return "Moodle is in maintenance mode; retry when it is open.";
+    case "noguest":
+      return "Guest accounts cannot use native login. Use a real Moodle account or `moodle auth login` in a browser.";
+    case "autologinkeygenerationlockout":
+      return "Moodle allows one autologin key per user every six minutes. Wait six minutes and run `moodle auth login --native` again.";
+    case "invalidprivatetoken":
+    case "missingautologinkey":
+    case "nocookie":
+      return "Moodle refused the mobile token for a new session. Run `moodle auth login --native` again; if it repeats, use `moodle auth login` in a browser.";
+    case "network":
+      return "Check the connection or VPN, then retry.";
+  }
+  if (code?.startsWith("http_") || code === "nonjsondata" || code === "invalidresponse") {
+    return "Check the Moodle address and connection, then retry, or run `moodle auth login` in a browser.";
+  }
+  return "Run `moodle auth login` in a browser or `moodle auth login --paste` instead.";
 }
 
 export function loadSessionFromEnv(env: Record<string, string | undefined> = process.env): MoodleSessionCookie | null {
@@ -637,12 +858,32 @@ async function readCache(baseUrl: string, options: AuthOptions): Promise<Authent
   }
 }
 
+interface SessionCacheExtras {
+  mobileToken?: NonNullable<CachedSession["mobileToken"]>;
+  mobileServiceEnabled?: boolean;
+  user?: UserInfo;
+}
+
+function withTokenRecordedAt(
+  token: NonNullable<CachedSession["mobileToken"]>,
+  previous: CachedSession["mobileToken"],
+  now: number,
+): NonNullable<CachedSession["mobileToken"]> {
+  const sameToken = previous?.wstoken === token.wstoken && previous?.privatetoken === token.privatetoken;
+  return {
+    ...token,
+    recordedAt: token.recordedAt ?? (sameToken ? previous?.recordedAt : undefined) ?? now,
+  };
+}
+
 async function refreshSessionCache(
   baseUrl: string,
   cookie: MoodleSessionCookie,
   context: SessionValidation,
   options: AuthOptions,
+  extras: SessionCacheExtras = {},
 ): Promise<void> {
+  const now = (options.now ?? Date.now)();
   const session: CachedSession = {
     baseUrl,
     cookieName: cookie.name,
@@ -650,7 +891,7 @@ async function refreshSessionCache(
     cookieValue: cookie.value,
     sesskey: context.sesskey,
     userid: context.userid,
-    savedAt: (options.now ?? Date.now)(),
+    savedAt: now,
   };
   try {
     // Keep what the previous session learned about this account: the services
@@ -660,6 +901,7 @@ async function refreshSessionCache(
     // Mobile-service support is a property of the instance, not the account, so
     // carry it across a login even when the user changed.
     if (typeof previous?.mobileServiceEnabled === "boolean") session.mobileServiceEnabled = previous.mobileServiceEnabled;
+    const previousToken = previous?.userid === context.userid ? previous.mobileToken : undefined;
     if (previous?.userid === context.userid) {
       if (previous.unavailable?.length) session.unavailable = previous.unavailable;
       if (previous.user) session.user = previous.user;
@@ -668,8 +910,21 @@ async function refreshSessionCache(
       // Only carry forward a token that can actually renew. A token without a
       // privatetoken is useless for the autologin key, so dropping it lets the
       // capture below fetch a real one instead of pinning the dead value.
-      if (previous.mobileToken?.privatetoken) session.mobileToken = previous.mobileToken;
+      if (previousToken?.privatetoken) {
+        session.mobileToken = {
+          ...previousToken,
+          // A cache written before token timestamps existed gets its first
+          // observation now; later writes keep the original time.
+          recordedAt: previousToken.recordedAt ?? now,
+        };
+      }
     }
+    // Never downgrade a working renewal token to one without a privatetoken.
+    if (extras.mobileToken && (extras.mobileToken.privatetoken || !session.mobileToken?.privatetoken)) {
+      session.mobileToken = withTokenRecordedAt(extras.mobileToken, previousToken, now);
+    }
+    if (extras.mobileServiceEnabled !== undefined) session.mobileServiceEnabled = extras.mobileServiceEnabled;
+    if (extras.user) session.user = extras.user;
     // A genuinely new cookie is worth one attempt to obtain a durable mobile
     // token; steady-state re-validation of the same cookie must not re-ask, and a
     // site already known not to offer the service is never probed again.
@@ -677,7 +932,7 @@ async function refreshSessionCache(
     if (!session.mobileToken && newCookie && options.captureMobileToken && session.mobileServiceEnabled !== false) {
       const captured = await captureMobileToken(baseUrl, cookie, options);
       session.mobileServiceEnabled = captured.supported;
-      if (captured.token) session.mobileToken = captured.token;
+      if (captured.token) session.mobileToken = withTokenRecordedAt(captured.token, previousToken, now);
     }
     await writeCachedSession(session, cacheOptions(options));
   } catch {
@@ -700,7 +955,7 @@ async function captureMobileToken(
     const { fetchMobileToken, readSiteAuthProfile } = await import("./mobile-login-core.js");
     const profile = await readSiteAuthProfile(baseUrl, fetchImpl);
     if (profile && !profile.mobileService) return { supported: false };
-    const token = (await fetchMobileToken(baseUrl, cookie, fetchImpl)) ?? undefined;
+    const token = (await fetchMobileToken(baseUrl, cookie, fetchImpl, profile?.launchUrl)) ?? undefined;
     // With a readable config, trust its flag; otherwise a minted token is itself
     // proof of support, and no token leaves support undetermined for next time.
     return { supported: profile?.mobileService ?? (token ? true : undefined), token };

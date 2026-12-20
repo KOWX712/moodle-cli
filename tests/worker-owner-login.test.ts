@@ -1,3 +1,5 @@
+import { md5Hex, type MobileToken } from "../src/mobile-login-core.js";
+import { createBrowserRunLogin, type BrowserRunBinding } from "../src/worker/browser-login.js";
 import {
   AuthBroker,
   createAuthBrokerApi,
@@ -48,16 +50,27 @@ function sessionBroker(): SessionBrokerApi {
   };
 }
 
-async function harness() {
+async function harness(options: { fetchImpl?: typeof fetch; readLaunchTokenUrl?: LoginBrowser["readLaunchTokenUrl"] } = {}) {
   let clock = 1_800_000_000_000;
   const browser = {
     open: vi.fn<LoginBrowser["open"]>(async () => ({ sessionId: "session-1", targetId: "target-1", liveViewUrl: LIVE_VIEW_URL })),
     readMoodleCookie: vi.fn<LoginBrowser["readMoodleCookie"]>(async () => null),
+    ...(options.readLaunchTokenUrl ? { readLaunchTokenUrl: vi.fn(options.readLaunchTokenUrl) } : {}),
     close: vi.fn<LoginBrowser["close"]>(async () => undefined),
   };
-  const adopt = vi.fn<(cookie: MoodleCookie, allowNewOwner: boolean) => Promise<AdoptResult>>(async () => "adopted");
+  const adopt = vi.fn<(cookie: MoodleCookie, allowNewOwner: boolean, mobileToken?: MobileToken) => Promise<AdoptResult>>(async () => "adopted");
   const storage = new MemoryStorage();
-  const broker = new AuthBroker({ storage }, { EXPECTED_HOST: HOST, MOODLE_ORIGIN }, { now: () => clock, browser, adopt, icon: async () => undefined });
+  const broker = new AuthBroker(
+    { storage },
+    { EXPECTED_HOST: HOST, MOODLE_ORIGIN },
+    {
+      now: () => clock,
+      browser,
+      adopt,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      icon: async () => undefined,
+    },
+  );
   const env: WorkerEnv = {
     EXPECTED_HOST: HOST,
     MCP_ACCESS_TOKEN_DIGEST: await digestBearerToken("access-token"),
@@ -338,5 +351,222 @@ describe("Worker owner sign-in through a remote browser", () => {
     const state = JSON.stringify([...h.storage.entries]);
     expect(state).not.toContain(SIGNED_IN.value);
     expect(state).not.toContain("live-view-secret");
+  });
+
+  it("opens launch.php on browser-SSO mobile sites and captures the mobile token before adopt()", async () => {
+    const order: string[] = [];
+    const tokenPayload = Buffer.from(["sig", "remote-ws", "remote-pt"].join(":::"), "utf8").toString("base64");
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/lib/ajax/service-nologin.php")) {
+        return Response.json([{ error: false, data: { enablewebservices: 1, enablemobilewebservice: 1, typeoflogin: 2 } }]);
+      }
+      if (url.pathname.endsWith("/admin/tool/mobile/launch.php")) {
+        order.push("launch");
+        return new Response(null, { status: 302, headers: { location: `moodlecli://token=${tokenPayload}` } });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const h = await harness({ fetchImpl });
+    h.adopt.mockImplementation(async () => {
+      order.push("adopt");
+      return "adopted";
+    });
+
+    const { response } = await signIn(h, { pairing_code: await openPairing(h) });
+
+    expect(response.status).toBe(303);
+    const openedUrl = new URL(h.browser.open.mock.calls[0]![0]);
+    expect(openedUrl.pathname).toBe("/admin/tool/mobile/launch.php");
+    expect(openedUrl.searchParams.get("service")).toBe("moodle_mobile_app");
+    expect(order).toEqual(["launch", "adopt"]);
+    expect(h.adopt).toHaveBeenCalledWith(SIGNED_IN, true, { wstoken: "remote-ws", privatetoken: "remote-pt" });
+  });
+
+  it("uses a verified inline launch token URL from the remote browser without a second launch.php call", async () => {
+    let launchCalls = 0;
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/lib/ajax/service-nologin.php")) {
+        return Response.json([{ error: false, data: { enablewebservices: 1, enablemobilewebservice: 1, typeoflogin: 3 } }]);
+      }
+      if (url.pathname.endsWith("/admin/tool/mobile/launch.php")) {
+        launchCalls += 1;
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    let openedPassport = "";
+    const h = await harness({
+      fetchImpl,
+      readLaunchTokenUrl: async () => {
+        const sig = md5Hex(`${MOODLE_ORIGIN}${openedPassport}`);
+        return `moodlemobile://token=${Buffer.from(`${sig}:::inline-ws:::inline-pt`, "utf8").toString("base64")}`;
+      },
+    });
+    h.browser.open.mockImplementation(async (url) => {
+      openedPassport = new URL(url).searchParams.get("passport") ?? "";
+      return { sessionId: "session-1", targetId: "target-1", liveViewUrl: LIVE_VIEW_URL };
+    });
+
+    await signIn(h, { pairing_code: await openPairing(h) });
+
+    expect(launchCalls).toBe(0);
+    expect(h.adopt).toHaveBeenCalledWith(SIGNED_IN, true, { wstoken: "inline-ws", privatetoken: "inline-pt" });
+  });
+
+  it("re-checks the captured launch token if the browser finishes launch.php during server-side fallback", async () => {
+    const tokenWithoutPrivate = Buffer.from(["sig", "ws-only", ""].join(":::"), "utf8").toString("base64");
+    let openedPassport = "";
+    let reads = 0;
+    const fetchImpl = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/lib/ajax/service-nologin.php")) {
+        return Response.json([{ error: false, data: { enablewebservices: 1, enablemobilewebservice: 1, typeoflogin: 3 } }]);
+      }
+      if (url.pathname.endsWith("/admin/tool/mobile/launch.php")) {
+        return new Response(null, { status: 302, headers: { location: `moodlecli://token=${tokenWithoutPrivate}` } });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const h = await harness({
+      fetchImpl,
+      readLaunchTokenUrl: async () => {
+        reads += 1;
+        if (reads === 1) return null;
+        const sig = md5Hex(`${MOODLE_ORIGIN}${openedPassport}`);
+        return `moodlecli://token=${Buffer.from(`${sig}:::raced-ws:::raced-pt`, "utf8").toString("base64")}`;
+      },
+    });
+    h.browser.open.mockImplementation(async (url) => {
+      openedPassport = new URL(url).searchParams.get("passport") ?? "";
+      return { sessionId: "session-1", targetId: "target-1", liveViewUrl: LIVE_VIEW_URL };
+    });
+
+    await signIn(h, { pairing_code: await openPairing(h) });
+
+    expect(reads).toBe(2);
+    expect(h.adopt).toHaveBeenCalledWith(SIGNED_IN, true, { wstoken: "raced-ws", privatetoken: "raced-pt" });
+  });
+
+  it("steers post-OIDC remote redirects back to launch.php and captures privatetoken over the live CDP socket", async () => {
+    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const listeners = new Map<string, Array<(event: { data?: unknown }) => void>>();
+    let socketClosed = false;
+    let connectCalls = 0;
+    const waitUntilPromises: Array<Promise<unknown>> = [];
+    const emit = (type: string, event: { data?: unknown } = {}) => {
+      for (const listener of listeners.get(type) ?? []) listener(event);
+    };
+    const fakeSocket = {
+      accept: vi.fn(),
+      send: vi.fn((raw: string) => {
+        const msg = JSON.parse(raw) as { id: number; method: string; params: Record<string, unknown> };
+        sent.push({ method: msg.method, params: msg.params });
+        const result = msg.method === "Network.getCookies"
+          ? { cookies: [{ name: "MoodleSession", value: "oidc-session-cookie" }] }
+          : {};
+        queueMicrotask(() => emit("message", { data: JSON.stringify({ id: msg.id, result }) }));
+      }),
+      close: vi.fn(() => {
+        socketClosed = true;
+        emit("close");
+      }),
+      addEventListener: vi.fn((type: string, listener: (event: { data?: unknown }) => void) => {
+        const list = listeners.get(type) ?? [];
+        list.push(listener);
+        listeners.set(type, list);
+      }),
+    };
+    const binding: BrowserRunBinding = {
+      acquire: vi.fn(async () => ({ sessionId: "br-session-1" })),
+      connectSession: vi.fn(async () => {
+        connectCalls += 1;
+        return {
+          webSocket: {
+            fetch: vi.fn(async () => ({ webSocket: fakeSocket } as unknown as Response)),
+          },
+        };
+      }),
+      getLiveView: vi.fn(async () => ({ devtoolsFrontendUrl: LIVE_VIEW_URL })),
+      closeSession: vi.fn(async () => undefined),
+      devtools: {
+        listTargets: vi.fn(async () => [{ id: "target-page-1", type: "page" }]),
+        newTarget: vi.fn(async () => ({ id: "target-page-2" })),
+      },
+    };
+    const browser = createBrowserRunLogin(binding, {
+      waitUntil: (promise) => { waitUntilPromises.push(promise); },
+    });
+    const launchUrl = `${MOODLE_ORIGIN}/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=pass123&urlscheme=moodlecli`;
+
+    const opened = await browser.open(launchUrl, 60_000, {
+      captureLaunch: { origin: MOODLE_ORIGIN, siteRoot: MOODLE_ORIGIN, prefix: "moodlecli://" },
+    });
+    expect(opened.liveViewUrl).toBe(LIVE_VIEW_URL);
+    expect(waitUntilPromises).toHaveLength(1);
+    expect(socketClosed).toBe(false);
+    expect(sent.map((item) => item.method)).toEqual(["Network.enable", "Fetch.enable", "Page.navigate"]);
+
+    // Simulate OIDC callback -> testsession hop -> /my/courses.php redirect losing wantsurl.
+    emit("message", {
+      data: JSON.stringify({
+        method: "Fetch.requestPaused",
+        params: { requestId: "r-oidc", request: { method: "GET", url: `${MOODLE_ORIGIN}/auth/oidc/?code=abc&state=xyz` } },
+      }),
+    });
+    emit("message", {
+      data: JSON.stringify({
+        method: "Fetch.requestPaused",
+        params: { requestId: "r-test", redirectedRequestId: "r-oidc", request: { method: "GET", url: `${MOODLE_ORIGIN}/login/index.php?testsession=42` } },
+      }),
+    });
+    emit("message", {
+      data: JSON.stringify({
+        method: "Fetch.requestPaused",
+        params: { requestId: "r-my", redirectedRequestId: "r-test", request: { method: "GET", url: `${MOODLE_ORIGIN}/my/courses.php` } },
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(sent).toContainEqual({ method: "Fetch.failRequest", params: { requestId: "r-my", errorReason: "Aborted" } });
+      expect(sent.filter((item) => item.method === "Page.navigate" && item.params.url === launchUrl)).toHaveLength(2);
+    });
+
+    // Simulate launch.php responding with 302 Location: moodlecli://token=... carrying privatetoken.
+    const sig = md5Hex(`${MOODLE_ORIGIN}pass123`);
+    const tokenUrl = `moodlecli://token=${Buffer.from(`${sig}:::cdp-ws:::cdp-pt`, "utf8").toString("base64")}`;
+    emit("message", {
+      data: JSON.stringify({
+        method: "Fetch.requestPaused",
+        params: {
+          requestId: "r-launch",
+          responseStatusCode: 302,
+          responseHeaders: [
+            { name: "Location", value: tokenUrl },
+            { name: "Set-Cookie", value: "MoodleSession=oidc-session-cookie; path=/" },
+          ],
+        },
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(sent).toContainEqual(expect.objectContaining({
+        method: "Fetch.fulfillRequest",
+        params: expect.objectContaining({
+          requestId: "r-launch",
+          responseCode: 200,
+          responseHeaders: expect.arrayContaining([
+            { name: "Set-Cookie", value: "MoodleSession=oidc-session-cookie; path=/" },
+          ]),
+        }),
+      }));
+    });
+
+    // Cookie read reuses the open socket; token read returns the captured custom-scheme URL.
+    expect(await browser.readMoodleCookie(opened, MOODLE_ORIGIN)).toEqual({ name: "MoodleSession", value: "oidc-session-cookie" });
+    expect(connectCalls).toBe(1);
+    expect(await browser.readLaunchTokenUrl!(opened)).toBe(tokenUrl);
+
+    await browser.close(opened);
+    await waitUntilPromises[0];
+    expect(socketClosed).toBe(true);
   });
 });

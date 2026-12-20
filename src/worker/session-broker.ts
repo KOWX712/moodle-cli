@@ -1,4 +1,5 @@
 import { createEncryptionKeyring, decryptValue, encryptValue, type EncryptionKeyring } from "./crypto.js";
+import { createSemaphore } from "../concurrency.js";
 import { createMoodleClientCore, MoodleClientCoreApiError } from "../moodle-client-core.js";
 import { createMoodleGateway, MoodleGatewayError, type MoodleGateway } from "../mcp/gateway.js";
 import { createMoodleMcpServer, type MoodleMcpServer } from "../mcp/server.js";
@@ -67,6 +68,8 @@ export interface SessionCandidate {
   cookieName: string;
   cookieValue: string;
   expectedRevision: number | null;
+  /** Durable mobile renewal token captured during sign-in (requires privatetoken). */
+  mobileToken?: MobileToken;
 }
 
 export interface SessionValidationSuccess {
@@ -99,6 +102,8 @@ export interface MoodleSessionUpstream {
   // Only where the site enables Moodle's mobile service: a live cookie buys a
   // durable token, and the token later mints a fresh cookie with nobody present.
   captureMobileToken?(cookie: { name: string; value: string }): Promise<MobileToken | null>;
+  // Confirms which Moodle userid owns a supplied mobile token before storing it.
+  verifyMobileTokenUser?(token: MobileToken): Promise<number | null>;
   // Null when Moodle refused the token; throws when Moodle could not be asked.
   mintSession?(moodleUserId: number, token: MobileToken): Promise<{ name: string; value: string } | null>;
 }
@@ -144,6 +149,9 @@ export class SessionBroker {
   private cachedSession: StoredSession | undefined;
   private cachedGateway?: { revision: number; cookieValue: string; sesskey: string; cacheEpoch: number; gateway: CachedMoodleGateway };
   private cachedServer?: { gateway: MoodleGateway; key: string; server: MoodleMcpServer };
+  // Serialize tool executions on the single MoodleSession so parallel agent tool
+  // calls share the warm DO cache instead of colliding on Moodle's PHP session lock.
+  private readonly toolCallSemaphore = createSemaphore(1);
   private latestVersionLoaded = false;
   private latestVersionCache: LatestVersionRecord | undefined;
   private latestVersionRefresh: Promise<string | undefined> | null = null;
@@ -217,7 +225,9 @@ export class SessionBroker {
       server = createMoodleMcpServer(gateway, { instructions, ...(signInUrl ? { signInUrl } : {}) });
       this.cachedServer = { gateway, key: serverKey, server };
     }
-    const response = await server.handle(envelope.request, context);
+    const response = method === "tools/call"
+      ? await this.toolCallSemaphore.run(() => server.handle(envelope.request, context))
+      : await server.handle(envelope.request, context);
     return Response.json({ response }, { headers: { "cache-control": "private, no-store" } });
   }
 
@@ -384,7 +394,13 @@ export class SessionBroker {
     const input = await readJson(request);
     if (input instanceof Response) return input;
     const candidate = isRecord(input)
-      ? { moodleOrigin: this.env.MOODLE_ORIGIN, cookieName: input.cookieName, cookieValue: input.cookieValue, expectedRevision: null }
+      ? {
+          moodleOrigin: this.env.MOODLE_ORIGIN,
+          cookieName: input.cookieName,
+          cookieValue: input.cookieValue,
+          expectedRevision: null,
+          ...(input.mobileToken !== undefined ? { mobileToken: input.mobileToken } : {}),
+        }
       : undefined;
     if (!isSessionCandidate(candidate) || !isRecord(input) || typeof input.allowNewOwner !== "boolean") {
       return problemResponse(400, "SESSION_CANDIDATE_INVALID", "Bad Request", "The session candidate is invalid.");
@@ -441,11 +457,28 @@ export class SessionBroker {
     const now = this.now();
     const nextAlarmAt = nextTouchAt(now, validation.remainingSeconds);
     if (!Number.isSafeInteger(validation.moodleUserId) || validation.moodleUserId <= 0) return "identity_unknown";
+    let suppliedMobileToken: MobileToken | undefined;
+    if (input.mobileToken?.privatetoken) {
+      const candidateToken: MobileToken = {
+        wstoken: input.mobileToken.wstoken,
+        privatetoken: input.mobileToken.privatetoken,
+      };
+      // Only accept a caller-supplied mobile token after proving it belongs to
+      // the same Moodle account as the validated session cookie.
+      if (this.dependencies.upstream.verifyMobileTokenUser) {
+        const tokenUserId = await this.dependencies.upstream.verifyMobileTokenUser(candidateToken).catch(() => null);
+        if (tokenUserId === validation.moodleUserId) suppliedMobileToken = candidateToken;
+      } else {
+        suppliedMobileToken = candidateToken;
+      }
+    }
     const result = await this.transaction(async (storage) => {
       const current = await this.readSession(storage);
       const admission = admit(current);
       if (admission !== "ok") return admission;
       if (current && current.moodle_user_id !== validation.moodleUserId) return "identity_mismatch" as const;
+      const mobileToken = suppliedMobileToken
+        ?? (current?.mobile_token && !current.mobile_token_failed ? current.mobile_token : undefined);
       const session: StoredSession = {
         cookie_value: validation.rotatedCookie ?? input.cookieValue,
         cookie_name: input.cookieName,
@@ -461,7 +494,7 @@ export class SessionBroker {
         cache_epoch: (current?.cache_epoch ?? 0) + 1,
         // The account check above makes the stored token safe to keep, unless
         // Moodle already refused it; then this sign-in fetches a fresh one.
-        ...(current?.mobile_token && !current.mobile_token_failed ? { mobile_token: current.mobile_token } : {}),
+        ...(mobileToken ? { mobile_token: mobileToken, mobile_token_failed: false } : {}),
         ...(current?.last_mint_at !== undefined ? { last_mint_at: current.last_mint_at } : {}),
       };
       await this.writeSession(storage, session);
@@ -972,7 +1005,20 @@ function isSessionCandidate(value: unknown): value is SessionCandidate {
     && value.cookieValue.length <= 4096
     && !/[\u0000-\u001f\u007f;]/.test(value.cookieValue)
     && (value.expectedRevision === null
-      || (Number.isInteger(value.expectedRevision) && (value.expectedRevision as number) >= 0));
+      || (Number.isInteger(value.expectedRevision) && (value.expectedRevision as number) >= 0))
+    && (value.mobileToken === undefined || isValidMobileToken(value.mobileToken));
+}
+
+function isValidMobileToken(value: unknown): value is MobileToken {
+  if (!isRecord(value)) return false;
+  return isTokenString(value.wstoken) && isTokenString(value.privatetoken);
+}
+
+function isTokenString(value: unknown): value is string {
+  return typeof value === "string"
+    && value.length > 0
+    && value.length <= 4096
+    && !/[\u0000-\u001f\u007f]/.test(value);
 }
 
 async function readJson(request: Request): Promise<unknown> {

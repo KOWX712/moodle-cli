@@ -5,6 +5,7 @@ import {
   type DeploymentCredentials,
 } from "../credentials/index.js";
 import { CliError } from "../../errors.js";
+import type { MobileToken } from "../../mobile-login-core.js";
 import { ONBOARDING_STAGES, type OnboardingStageId } from "./onboarding.js";
 
 export const MANAGED_SESSION_ENDPOINTS = {
@@ -81,6 +82,7 @@ export interface MoodleSessionMaterial {
   cookieValue: string;
   fingerprint: string;
   remoteRevision: number | null;
+  mobileToken?: MobileToken;
 }
 
 export interface WorkerReadiness {

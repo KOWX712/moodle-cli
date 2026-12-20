@@ -375,7 +375,15 @@ export function createCachedGateway(
         }
       : {}),
     listCourses: () => cached("courses", TTL.courses, () => inner.listCourses()),
-    getCourse: (input) => cached(stableKey("course", input.courseId), TTL.course, () => inner.getCourse(input)),
+    getCourse: (input) => {
+      const fullKey = stableKey("course", input.courseId);
+      if (input.includeAvailabilityReasons === false) {
+        const fullHit = readEntry<Awaited<ReturnType<MoodleGateway["getCourse"]>>>(fullKey);
+        if (fullHit.hit) return Promise.resolve(fullHit.value);
+        return cached(stableKey("courseLite", input.courseId), TTL.course, () => inner.getCourse(input));
+      }
+      return cached(fullKey, TTL.course, () => inner.getCourse(input));
+    },
     listActivities: (input) => cached(stableKey("activities", input), TTL.activities, () => inner.listActivities(input)),
     getActivity: (input) => cached(stableKey("activity", input.activityId), TTL.activity, () => inner.getActivity(input)),
     ...(inner.getQuizAttempt

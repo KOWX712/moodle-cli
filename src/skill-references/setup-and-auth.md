@@ -37,6 +37,18 @@ The CLI tries these session sources:
 When no browser cookie is readable, `moodle auth login` opens the Moodle sign-in
 page and waits for the session to appear.
 
+On a site that enables Moodle's mobile web service, `moodle auth login --native`
+signs in with the Moodle username and password through `/login/token.php`, the
+same endpoint the Moodle app uses. It mints a `MoodleSession` cookie through
+Moodle's mobile autologin and stores the durable mobile token in the encrypted
+session cache, so later commands renew an expired session automatically with no
+browser or cookie store. It needs HTTPS and a non-admin account (Moodle withholds
+the private token needed for renewal from site administrators), and cannot be
+combined with `--paste`. The prompt does not echo credentials and does not store
+them; for scripts, set `MOODLE_USERNAME` and `MOODLE_PASSWORD`. Moodle allows one
+autologin key per user every six minutes, so a second login within that window
+must wait.
+
 Sites behind Okta can use the okta-auth CLI instead, only when the user asks for
 it. The npm package `okta-auth-cli` installs `okta-auth`, the Python one `okta`;
 moodle-cli runs `okta` when both are installed:
@@ -70,26 +82,23 @@ Setup is complete when this returns the authenticated Moodle user.
 
 ## Keep the Session Alive
 
-Moodle expires idle sessions server-side (often a few hours). To avoid re-running SSO logins:
+Moodle expires idle sessions server-side (often a few hours). Normal commands renew lazily: when Moodle rejects the cached cookie, the CLI mints a fresh session cookie and retries the command. On a site with Moodle's mobile web service, `moodle auth login` or `moodle auth login --native` stores a durable mobile token, so renewal needs no browser or cookie store. Renewal reuses that token unchanged: Moodle mints a new session cookie but does not rotate or extend the token. Moodle does not expose token issuance time or expiry, so `moodle auth status` reports only when this CLI first stored the token and marks the token expiry unknown.
 
 ```bash
-moodle auth status --json              # cache freshness + server session state
-moodle auth keepalive --json           # renew once (re-login from browser cookies if expired)
-moodle auth keepalive install          # macOS launch agent, renews every 30 min
-moodle auth keepalive install --interval 15
-moodle auth keepalive uninstall
-moodle auth login --json               # extract a session; open the browser if needed
+moodle auth status --json              # session timeout, renewal-token age, keepalive state
+moodle auth keepalive --json           # renew once now (normal commands renew lazily)
+moodle auth login --json               # sign in and capture a session; opens the browser if needed
 ```
 
-On Linux, schedule `moodle auth keepalive --json` with cron instead of `install`.
+No background job is needed, and first-run sign-in does not offer or install one. To opt in on macOS, `moodle auth keepalive install` registers a launch agent that runs every 30 minutes (`--interval 15` changes it), and `moodle auth keepalive uninstall` removes it. On Linux, schedule `moodle auth keepalive --json` with cron if you want periodic renewal.
 
-`moodle auth login` first checks local session sources. If none is valid, it opens Moodle's login page in the system browser and waits up to two minutes for the completed SSO/OAuth login.
+`moodle auth login` forces a fresh sign-in: it checks local session sources (environment variables, browser cookies, or Okta when enabled) and, if none is valid, opens Moodle's sign-in page in a CLI-controlled browser window for up to five minutes. Normal commands and `moodle auth keepalive` use any stored mobile token to mint a fresh cookie silently before requiring another sign-in.
 
 ## Recover Failures
 
 - **No usable MoodleSession**: sign in to Moodle in a supported browser and retry, run `moodle auth login`, or provide `MOODLE_SESSION` through the environment.
 - **Configured site is wrong**: correct `MOODLE_BASE_URL` or the saved `base_url`, then rerun `moodle user --json`.
-- **Cached session expired**: run `moodle auth login`, or rerun with `--no-cache` once so the CLI reacquires a session.
+- **Cached session expired**: normal commands renew lazily from the stored mobile token when one is available; otherwise run `moodle auth login`. If the site enables the mobile service, `moodle auth login --native` sets up mobile-token renewal; wait six minutes if Moodle reports the autologin key lockout.
 - **Non-interactive config error**: set `MOODLE_BASE_URL`; a pipe cannot answer the first-run prompt.
 
 ## Manage the Private MCP Server

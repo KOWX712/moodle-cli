@@ -1,3 +1,12 @@
+import { MOBILE_URL_SCHEME } from "../constants.js";
+import {
+  fetchMobileToken,
+  mobileLaunchUrl,
+  parseLaunchToken,
+  randomPassport,
+  readSiteAuthProfile,
+  type MobileToken,
+} from "../mobile-login-core.js";
 import { digestBearerToken } from "./auth.js";
 import type { LoginBrowser, LoginBrowserHandle, MoodleCookie } from "./browser-login.js";
 import type { DurableObjectNamespaceLike } from "./http.js";
@@ -34,7 +43,8 @@ export interface OwnerLoginOptions {
   moodleOrigin?: string;
   mcpUrl: string;
   browser?: LoginBrowser;
-  adopt?(cookie: MoodleCookie, allowNewOwner: boolean): Promise<AdoptResult>;
+  adopt?(cookie: MoodleCookie, allowNewOwner: boolean, mobileToken?: MobileToken): Promise<AdoptResult>;
+  fetchImpl?: typeof fetch;
   pairing: { check(code: string): Promise<boolean>; close(): Promise<void> };
   now: () => number;
   createSecret: () => string;
@@ -45,6 +55,12 @@ export interface OwnerLogin extends OwnerVerifier {
   signOutAll(): Promise<void>;
 }
 
+interface LaunchCapture {
+  passport: string;
+  siteUrls: string[];
+  customUrl?: string;
+}
+
 interface LoginRecord {
   digest: string;
   browser: LoginBrowserHandle;
@@ -53,6 +69,7 @@ interface LoginRecord {
   returnTo: string;
   claim: boolean;
   trusted: boolean;
+  launch?: LaunchCapture;
   seenCookie?: string;
   seenAt?: number;
 }
@@ -69,7 +86,7 @@ interface LaunchCount {
 }
 
 export function createOwnerLogin(options: OwnerLoginOptions): OwnerLogin {
-  const { storage, browser, adopt, moodleOrigin, now } = options;
+  const { storage, browser, adopt, moodleOrigin, fetchImpl, now } = options;
   const signInAvailable = Boolean(browser && adopt && moodleOrigin);
 
   async function readOwner(request: Request): Promise<OwnerSession | null> {
@@ -138,9 +155,35 @@ export function createOwnerLogin(options: OwnerLoginOptions): OwnerLogin {
     }
     if (record) await endLogin(record);
 
+    // On browser/embedded mobile-SSO sites, enter through launch.php instead of
+    // /my/ so Moodle never renders a page that clears `justloggedin` before we
+    // capture the private renewal token.
+    let openUrl = `${moodleOrigin}/my/`;
+    let launch: LaunchCapture | undefined;
+    if (fetchImpl) {
+      const profile = await readSiteAuthProfile(moodleOrigin!, boundedFetch(fetchImpl, 5_000)).catch(() => null);
+      if (profile?.mobileService && (profile.appLogin === "browser" || profile.appLogin === "embedded")) {
+        const passport = randomPassport();
+        openUrl = mobileLaunchUrl(moodleOrigin!, passport, MOBILE_URL_SCHEME, profile.launchUrl);
+        launch = {
+          passport,
+          siteUrls: [moodleOrigin!, ...(profile.siteUrl ? [profile.siteUrl] : [])],
+          ...(profile.launchUrl ? { customUrl: profile.launchUrl } : {}),
+        };
+      }
+    }
+
     let opened: Awaited<ReturnType<LoginBrowser["open"]>>;
     try {
-      opened = await browser!.open(`${moodleOrigin}/my/`, LOGIN_TTL_MS);
+      opened = launch
+        ? await browser!.open(openUrl, LOGIN_TTL_MS, {
+            captureLaunch: {
+              origin: new URL(moodleOrigin!).origin,
+              siteRoot: moodleOrigin!,
+              prefix: `${MOBILE_URL_SCHEME}://`,
+            },
+          })
+        : await browser!.open(openUrl, LOGIN_TTL_MS);
     } catch {
       return htmlResponse(noticePage("Remote browser unavailable", "Cloudflare could not start the remote browser. Its free plan allows 10 browser minutes a day; try again later, or approve with `moodle mcp pair`."), 503);
     }
@@ -153,6 +196,7 @@ export function createOwnerLogin(options: OwnerLoginOptions): OwnerLogin {
       returnTo,
       claim,
       trusted,
+      ...(launch ? { launch } : {}),
     });
     return redirect(LOGIN_PATH, [cookie(LOGIN_COOKIE, secret, LOGIN_TTL_MS)]);
   }
@@ -183,7 +227,33 @@ export function createOwnerLogin(options: OwnerLoginOptions): OwnerLogin {
     if (seen === record.seenCookie && now() - (record.seenAt ?? 0) < RECHECK_SAME_COOKIE_MS) {
       return htmlResponse(waitingPage(record, now()));
     }
-    const result = await adopt!(found, record.claim);
+    let mobileToken: MobileToken | undefined;
+    if (record.launch) {
+      // Capture the mobile token before adopt() fetches /my/, because rendering
+      // /my/ clears `justloggedin` and causes launch.php to omit privatetoken
+      // for accounts that already have a mobile token.
+      const readCaptured = async () => {
+        const inlineUrl = await browser!.readLaunchTokenUrl?.(record.browser).catch(() => null);
+        return inlineUrl
+          ? parseLaunchToken(inlineUrl, { siteUrls: record.launch!.siteUrls, passport: record.launch!.passport })
+          : null;
+      };
+      let captured = await readCaptured();
+      if (!captured?.privatetoken && fetchImpl) {
+        captured = await fetchMobileToken(moodleOrigin!, found, boundedFetch(fetchImpl, 10_000), record.launch.customUrl).catch(() => null);
+      }
+      if (!captured?.privatetoken) {
+        // Re-check in case the remote browser's own launch.php redirect arrived while
+        // the server-side fetch was in flight.
+        captured = await readCaptured();
+      }
+      if (captured?.privatetoken) {
+        mobileToken = { wstoken: captured.wstoken, privatetoken: captured.privatetoken };
+      }
+    }
+    const result = mobileToken
+      ? await adopt!(found, record.claim, mobileToken)
+      : await adopt!(found, record.claim);
     if (result === "adopted") {
       await endLogin(record);
       if (record.claim) await options.pairing.close();
@@ -228,11 +298,16 @@ export function createOwnerLogin(options: OwnerLoginOptions): OwnerLogin {
 
 export function createSessionAdopter(namespace: DurableObjectNamespaceLike): NonNullable<OwnerLoginOptions["adopt"]> {
   const stub = namespace.get(namespace.idFromName("primary"));
-  return async (cookie, allowNewOwner) => {
+  return async (cookie, allowNewOwner, mobileToken) => {
     const response = await stub.fetch(new Request("https://session-broker/session/adopt", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ cookieName: cookie.name, cookieValue: cookie.value, allowNewOwner }),
+      body: JSON.stringify({
+        cookieName: cookie.name,
+        cookieValue: cookie.value,
+        allowNewOwner,
+        ...(mobileToken?.privatetoken ? { mobileToken: { wstoken: mobileToken.wstoken, privatetoken: mobileToken.privatetoken } } : {}),
+      }),
     }));
     if (response.status === 201) return "adopted";
     if (response.status === 422) return "not_signed_in";
@@ -241,6 +316,10 @@ export function createSessionAdopter(namespace: DurableObjectNamespaceLike): Non
     if (code === "OWNER_CLAIM_REQUIRED") return "claim_required";
     return "unavailable";
   };
+}
+
+function boundedFetch(fetchImpl: typeof fetch, timeoutMs: number): typeof fetch {
+  return (input, init) => fetchImpl(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) });
 }
 
 // Only the authorization endpoint may be a return target, so the sign-in cannot be

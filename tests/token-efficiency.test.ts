@@ -1,4 +1,7 @@
 import { readFileSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { buildProgram, runCli } from "../src/cli.js";
@@ -549,6 +552,7 @@ describe("token efficiency regressions", () => {
     let stderr = "";
     const code = await runCli(["node", "moodle", "courses", "--json", "--fields", "id,code"], {
       env: { MOODLE_BASE_URL: BASE_URL, MOODLE_SESSION: "fixture" },
+      homeDir: await mkdtemp(join(tmpdir(), "moodle-cli-token-efficiency-")),
       stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
       stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
       fetchImpl: async (url, init) => {
@@ -585,6 +589,7 @@ describe("token efficiency regressions", () => {
     let stderr = "";
     const code = await runCli(["node", "moodle", "activities", "show", "99", "--json"], {
       env: { MOODLE_BASE_URL: SUBPATH_BASE, MOODLE_SESSION: "fixture", MOODLE_NO_UPDATE_CHECK: "1" },
+      homeDir: await mkdtemp(join(tmpdir(), "moodle-cli-token-efficiency-")),
       stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
       stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
       fetchImpl: async (input, init) => {
@@ -633,6 +638,7 @@ describe("token efficiency regressions", () => {
     let stderr = "";
     const code = await runCli(["node", "moodle", "threads", "show", "77", "--json"], {
       env: { MOODLE_BASE_URL: BASE_URL, MOODLE_SESSION: "fixture", MOODLE_NO_UPDATE_CHECK: "1" },
+      homeDir: await mkdtemp(join(tmpdir(), "moodle-cli-token-efficiency-")),
       stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
       stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
       fetchImpl: async (_input, init) => {

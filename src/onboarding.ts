@@ -1,7 +1,6 @@
 import type { Ui } from "@bunizao/cli-kit";
 import { loginUrl, type AuthenticatedSession } from "./auth.js";
-import { KEEPALIVE_DEFAULT_INTERVAL_MINUTES } from "./constants.js";
-import { AuthError, CliError } from "./errors.js";
+import { AuthError } from "./errors.js";
 
 /**
  * What the first-run sign-in needs from the rest of the CLI. Each function is one
@@ -10,7 +9,6 @@ import { AuthError, CliError } from "./errors.js";
  */
 export interface OnboardingDeps {
   readonly baseUrl: string;
-  readonly platform: NodeJS.Platform;
   showWordmark(ui: Ui): void;
   /** True when no browser cookie store on this machine can be read, so a sign-in in the person's own browser is invisible to us. */
   storesBlocked(): Promise<boolean>;
@@ -21,8 +19,6 @@ export interface OnboardingDeps {
   browserLogin(onOpened: (url: string) => void): Promise<AuthenticatedSession>;
   /** Take the MoodleSession cookie from a prompt. */
   pasteLogin(): Promise<AuthenticatedSession>;
-  keepaliveInstalled(): Promise<boolean>;
-  installKeepalive(): Promise<{ interval_minutes: number; plist_path: string }>;
 }
 
 type Method = "own-browser" | "cli-browser" | "paste" | "stop";
@@ -89,34 +85,5 @@ export async function signInInteractively(ui: Ui, deps: OnboardingDeps): Promise
       }
     }
   }
-  await offerRenewal(ui, deps);
   return session;
-}
-
-/**
- * A session that is touched every half hour rarely expires, which is the difference
- * between signing in once and signing in every morning. Offered once, on macOS,
- * where the CLI can register the launch agent itself.
- */
-async function offerRenewal(ui: Ui, deps: OnboardingDeps): Promise<void> {
-  if (deps.platform !== "darwin" || await deps.keepaliveInstalled()) return;
-  ui.note([
-    `A background job can renew this session every ${KEEPALIVE_DEFAULT_INTERVAL_MINUTES} minutes, so it rarely expires.`,
-    "It runs moodle auth keepalive; moodle auth keepalive uninstall removes it.",
-  ].join("\n"), "Stay signed in");
-  const wanted = await ui.confirm("Renew the session automatically?", { initial: true }).catch((error: unknown) => {
-    // Declining here must not throw away the sign-in that just succeeded.
-    if (error instanceof CliError && error.code === "cancelled") return false;
-    throw error;
-  });
-  if (!wanted) {
-    ui.info("Later: moodle auth keepalive install");
-    return;
-  }
-  try {
-    const result = await deps.installKeepalive();
-    ui.step(`Renewing every ${result.interval_minutes} min; agent at ${result.plist_path}`);
-  } catch (error) {
-    ui.warn(`${error instanceof Error ? error.message : String(error)}\nLater: moodle auth keepalive install`);
-  }
 }

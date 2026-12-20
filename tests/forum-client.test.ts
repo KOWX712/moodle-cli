@@ -225,4 +225,49 @@ describe("forum public write surface", () => {
     expect(await client.setForumSubscription(66, false)).toEqual({ forum_id: 66, subscribed: false });
     expect(changes).toBe(2);
   });
+
+  it("uses group=0 once for visible-groups forums and avoids re-fetching the already-selected separate group", async () => {
+    const requested: string[] = [];
+    const client = writeClient(async (input) => {
+      const url = new URL(String(input));
+      requested.push(`${url.pathname}${url.search}`);
+      if (url.search === "?id=70") {
+        return responseAt(`<html><body>
+          <form id="selectgroup"><select name="group">
+            <option value="0">All participants</option>
+            <option value="1" selected>G1</option>
+            <option value="2">G2</option>
+            <option value="3">G3</option>
+          </select></form></body></html>`, String(input));
+      }
+      if (url.search === "?id=70&group=0") {
+        return responseAt(`<html><body><a href="${BASE}/mod/forum/discuss.php?d=501">All groups thread</a></body></html>`, String(input));
+      }
+      if (url.search === "?id=71") {
+        return responseAt(`<html><body>
+          <form id="selectgroup"><select name="group">
+            <option value="10" selected>Section A</option>
+            <option value="20">Section B</option>
+          </select></form>
+          <a href="${BASE}/mod/forum/discuss.php?d=601">Thread A</a>
+        </body></html>`, String(input));
+      }
+      if (url.search === "?id=71&group=20") {
+        return responseAt(`<html><body><a href="${BASE}/mod/forum/discuss.php?d=602">Thread B</a></body></html>`, String(input));
+      }
+      throw new Error(`Unexpected request: ${url.pathname}${url.search}`);
+    });
+
+    const visible = await client.getForumDiscussionRefs(70);
+    expect(visible.map((ref) => ref.id)).toEqual([501]);
+    expect(requested).toEqual(["/mod/forum/view.php?id=70", "/mod/forum/view.php?id=70&group=0"]);
+
+    requested.length = 0;
+    const separate = await client.getForumDiscussionRefs(71);
+    expect(separate.map((ref) => [ref.id, ref.group_id, ref.group_name])).toEqual([
+      [601, 10, "Section A"],
+      [602, 20, "Section B"],
+    ]);
+    expect(requested).toEqual(["/mod/forum/view.php?id=71", "/mod/forum/view.php?id=71&group=20"]);
+  });
 });

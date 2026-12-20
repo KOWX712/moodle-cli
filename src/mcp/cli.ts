@@ -1,7 +1,7 @@
 import { createTheme, type Theme } from "@bunizao/cli-kit";
 
 import { clearFileReadCache } from "../read-cache.js";
-import { deleteCachedSession } from "../session-cache.js";
+import { deleteCachedSession, readCachedSession } from "../session-cache.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -730,6 +730,10 @@ class DefaultMcpCommandService implements McpCommandService {
       this.credentials.read(profile),
     ]);
     if (!receipt || !credentials) throw new UsageError(`No managed Moodle MCP deployment exists for profile ${profile}.`);
+    const cached = await readCachedSession(config.baseUrl, { homeDir: this.homeDirectory, allowExpired: true }).catch(() => null);
+    const mobileToken = cached?.userid === session.userid && cached.mobileToken?.privatetoken
+      ? { wstoken: cached.mobileToken.wstoken, privatetoken: cached.mobileToken.privatetoken }
+      : undefined;
     const uploaded = await this.worker.putSession({
       endpoint: receipt.productionEndpoint,
       sessionSyncToken: credentials.sessionSyncToken,
@@ -740,6 +744,7 @@ class DefaultMcpCommandService implements McpCommandService {
         cookieValue: session.cookie.value,
         fingerprint: sha256(`${session.cookie.name}\0${session.cookie.value}`),
         remoteRevision: receipt.sessionRevision,
+        ...(mobileToken ? { mobileToken } : {}),
       },
     });
     await this.receipts.write({ ...receipt, sessionRevision: uploaded.revision });

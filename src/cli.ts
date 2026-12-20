@@ -2,7 +2,7 @@ import { activityRow, compactFileEntry, itemRow, postRow, stripEmpty } from "./r
 import { projectFields } from "./fields.js";
 import { mkdir, readFile, rm, readdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { CACHE_DIR_NAME, CONFIG_DIR_NAME, ENV_MOODLE_BASE_URL, ENV_MOODLE_URL, MOODLE_SESSION_COOKIE_PREFIX } from "./constants.js";
+import { CACHE_DIR_NAME, CONFIG_DIR_NAME, ENV_MOODLE_BASE_URL, ENV_MOODLE_PASSWORD, ENV_MOODLE_URL, ENV_MOODLE_USERNAME, MOODLE_SESSION_COOKIE_PREFIX } from "./constants.js";
 import type { IntentService } from "./intents.js";
 import { humanDescription, type ToolName } from "./intent-meta.js";
 import { ReferenceError, normalize, resolveSection, splitUnitPhrase, withChildSections, type Candidate } from "./resolve.js";
@@ -356,12 +356,10 @@ export function buildProgram(io: CliIO = {}): Command {
       { signInInteractively },
       { browserCookieStores, cookieStoresBlocked },
       { getAuthenticatedSession, getAuthenticatedSessionWithBrowserFallback },
-      { installKeepalive, keepaliveStatus },
     ] = await Promise.all([
       import("./onboarding.js"),
       import("./cookie-stores.js"),
       import("./auth.js"),
-      import("./keepalive.js"),
     ]);
     const ui = createUi({ input: io.stdin ?? process.stdin, output: stderr as Writable, interactive: true });
     const auth = { env: io.env, fetch: io.fetchImpl, homeDir: io.homeDir, captureMobileToken: true };
@@ -369,15 +367,12 @@ export function buildProgram(io: CliIO = {}): Command {
     try {
       await signInInteractively(ui, {
         baseUrl,
-        platform: process.platform,
         showWordmark,
         storesBlocked: async () => cookieStoresBlocked(await browserCookieStores({ homeDir: io.homeDir })),
         openInBrowser: async url => { if (!await openInBrowser(url)) throw new Error("Could not open the browser."); },
         readBrowserSession: () => getAuthenticatedSession(baseUrl, { ...auth, noCache: true, nonInteractive: true }),
         browserLogin: onBrowserOpened => getAuthenticatedSessionWithBrowserFallback(baseUrl, { ...auth, onBrowserOpened }),
         pasteLogin: () => pasteLogin(baseUrl, true),
-        keepaliveInstalled: async () => (await keepaliveStatus(io.homeDir)).installed,
-        installKeepalive: () => installKeepalive({ homeDir: io.homeDir }),
       });
       await (await import("./read-cache.js")).clearFileReadCache(io.homeDir);
     } finally {
@@ -432,11 +427,9 @@ export function buildProgram(io: CliIO = {}): Command {
     }
     if (!query) {
       if (outputFormat(merged, stdout) === "table") {
-        const [unitData, dueData, newsData] = await Promise.all([
-          service.run("unit", { unit }),
-          service.run("due", { unit }),
-          service.run("news", { unit, limit: 1 }),
-        ]);
+        const unitData = await service.run("unit", { unit });
+        const dueData = await service.run("due", { unit });
+        const newsData = await service.run("news", { unit, limit: 1 });
         let data = unitData;
         // The label, not the bare name: a nested child's own name ("Own time") repeats.
         const current = (data.unit as { current_section?: { name: string } }).current_section;
@@ -1140,7 +1133,7 @@ export function buildProgram(io: CliIO = {}): Command {
 
   const auth = program.command("auth").description("Session and keepalive utilities.");
 
-  addOutputOptions(auth.command("status").description("Show cached session freshness and keepalive state.")).action(
+  addOutputOptions(auth.command("status").description("Show cached session lifetime, renewal-token details and keepalive state.")).action(
     async (options: OutputCommandOptions) => {
       const [baseUrl, { getAuthStatus }, { runtimeSupportsCookies }] = await Promise.all([
         runtime.baseUrl(),
@@ -1194,12 +1187,16 @@ export function buildProgram(io: CliIO = {}): Command {
   addOutputOptions(
     auth
       .command("login")
-      .description("Sign in through a browser the CLI controls, then capture the session.")
+      .description("Sign in through a browser or mobile-app credentials, then capture the session.")
       .option("--paste", "Take the MoodleSession cookie from a prompt instead of the browser store.")
+      .option("--native", "Sign in with your Moodle username and password through the mobile app, then renew the session automatically.")
       .option("--okta", "Sign in through the okta-auth CLI (okta-auth or okta) from now on, for sites behind Okta.")
       .option("--no-okta", "Stop using the okta-auth CLI as a session source."),
   ).action(
-    async (options: OutputCommandOptions & { paste?: boolean; okta?: boolean }) => {
+    async (options: OutputCommandOptions & { paste?: boolean; native?: boolean; okta?: boolean }) => {
+      if (options.paste && options.native) {
+        throw new UsageError("Choose one sign-in method: --paste or --native.", "Run `moodle auth login --paste` or `moodle auth login --native`.");
+      }
       const baseUrl = await runtime.baseUrl();
       const humanOutput = outputFormat(options, stdout) === "table";
       // A project's config can point base_url anywhere, so the first --okta for a
@@ -1211,9 +1208,11 @@ export function buildProgram(io: CliIO = {}): Command {
         }
         await saveOktaConsent(baseUrl, options.okta, configOptions());
       }
-      const session = options.paste
-        ? await pasteLogin(baseUrl, humanOutput)
-        : await (await import("./auth.js")).getAuthenticatedSessionWithBrowserFallback(baseUrl, {
+      const session = options.native
+        ? await nativeLogin(baseUrl, humanOutput)
+        : options.paste
+          ? await pasteLogin(baseUrl, humanOutput)
+          : await (await import("./auth.js")).getAuthenticatedSessionWithBrowserFallback(baseUrl, {
           env: io.env,
           fetch: io.fetchImpl,
           homeDir: io.homeDir,
@@ -1224,8 +1223,32 @@ export function buildProgram(io: CliIO = {}): Command {
             : undefined,
         });
       await (await import("./read-cache.js")).clearFileReadCache(io.homeDir);
-      const result = { base_url: baseUrl, userid: session.userid, cookie_source: session.cookie.source ?? "unknown" };
-      await runtime.output(result, () => `Authenticated as userid ${result.userid} via ${result.cookie_source}`, options);
+      const resolvedBaseUrl = session.baseUrl ?? baseUrl;
+      const { sameSiteRoot } = await import("./site-root.js");
+      let savedBaseUrlTo: string | undefined;
+      let overriddenBy: string | undefined;
+      if (!sameSiteRoot(resolvedBaseUrl, baseUrl)) {
+        const env = io.env ?? process.env;
+        overriddenBy = [ENV_MOODLE_BASE_URL, ENV_MOODLE_URL].find((name) => env[name]);
+        // Keep config.yaml aligned with the host that accepted login (for example
+        // after a requirecorrectaccess www toggle) so later commands hit the cache.
+        if (!overriddenBy) {
+          const { saveBaseUrl } = await import("./config.js");
+          savedBaseUrlTo = await saveBaseUrl(resolvedBaseUrl, configOptions());
+        }
+      }
+      const result = {
+        base_url: resolvedBaseUrl,
+        userid: session.userid,
+        cookie_source: session.cookie.source ?? "unknown",
+        ...(savedBaseUrlTo ? { saved_to: savedBaseUrlTo } : {}),
+        ...(overriddenBy ? { overridden_by: overriddenBy } : {}),
+      };
+      await runtime.output(result, () => [
+        `Authenticated as userid ${result.userid} via ${result.cookie_source}`,
+        ...(savedBaseUrlTo ? [`Updated site URL to ${resolvedBaseUrl} in ${savedBaseUrlTo}.`] : []),
+        ...(overriddenBy ? [`${overriddenBy} is set to ${baseUrl}; update it to ${resolvedBaseUrl} so later commands reuse the cached session.`] : []),
+      ].join("\n"), options);
     },
   );
 
@@ -1245,10 +1268,64 @@ export function buildProgram(io: CliIO = {}): Command {
     return authenticateWithPastedCookie(baseUrl, raw, { env: io.env, fetch: io.fetchImpl, homeDir: io.homeDir, captureMobileToken: true });
   }
 
+  async function nativeLogin(baseUrl: string, humanOutput: boolean) {
+    const [{ readSecretLine }, { authenticateWithNativeCredentials }] = await Promise.all([
+      import("./secret-input.js"),
+      import("./auth.js"),
+    ]);
+    const env = io.env ?? process.env;
+    let username = env[ENV_MOODLE_USERNAME]?.trim() || undefined;
+    // Passwords are sent verbatim: trimming could change a valid credential.
+    let password = env[ENV_MOODLE_PASSWORD] || undefined;
+    const input = io.stdin ?? process.stdin;
+    if (!username || !password) {
+      if (input.isTTY) {
+        if (humanOutput) {
+          stderr.write(`Sign in to ${baseUrl} with your Moodle account. Credentials are not echoed and are not stored.\n`);
+        }
+        if (!username) {
+          const value = await readSecretLine(input, stderr as NodeJS.WritableStream, "Moodle username: ");
+          if (value === null) throw new CliError("cancelled", "Login cancelled.");
+          username = value || undefined;
+        }
+        if (!password) {
+          const value = await readSecretLine(input, stderr as NodeJS.WritableStream, "Moodle password: ", { trim: false });
+          if (value === null) throw new CliError("cancelled", "Login cancelled.");
+          password = value || undefined;
+        }
+      } else {
+        let lines: string[] = [];
+        try {
+          const chunks: Buffer[] = [];
+          for await (const chunk of input) {
+            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk));
+          }
+          lines = Buffer.concat(chunks).toString("utf8").split(/\r?\n/u);
+        } catch {
+          lines = [];
+        }
+        let index = 0;
+        if (!username) username = lines[index++]?.trim() || undefined;
+        if (!password) password = lines[index++] || undefined;
+      }
+    }
+    if (!username || !password) {
+      throw new AuthError(
+        "Username and password are required for native login.",
+        "Set MOODLE_USERNAME and MOODLE_PASSWORD, or run `moodle auth login --native` in a terminal.",
+      );
+    }
+    return authenticateWithNativeCredentials(baseUrl, username, password, {
+      env: io.env,
+      fetch: io.fetchImpl,
+      homeDir: io.homeDir,
+    });
+  }
+
   const keepalive = addOutputOptions(
     auth
       .command("keepalive")
-      .description("Renew the Moodle session once; used by the background keepalive agent.").summary("Renew the session once")
+      .description("Renew the Moodle session now; normal commands otherwise renew lazily on expiry.").summary("Renew the session once")
       .option("--no-renew", "Only touch the session; skip re-login when it is expired."),
   ).action(async (options: OutputCommandOptions & { renew: boolean }) => {
     const [baseUrl, { keepAliveOnce }] = await Promise.all([runtime.baseUrl(), import("./keepalive.js")]);

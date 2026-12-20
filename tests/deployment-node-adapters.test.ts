@@ -478,9 +478,13 @@ describe("FetchManagedWorkerClient", () => {
         cookieValue: "private-cookie",
         fingerprint: "fingerprint",
         remoteRevision: null,
+        mobileToken: { wstoken: "ws-1", privatetoken: "pt-1" },
       },
     })).resolves.toEqual({ revision: 1 });
     expect(fetchImpl).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body))).toMatchObject({
+      mobileToken: { wstoken: "ws-1", privatetoken: "pt-1" },
+    });
     expect(sleep).toHaveBeenNthCalledWith(1, 500);
     expect(sleep).toHaveBeenNthCalledWith(2, 1_000);
     expect(sleep).toHaveBeenNthCalledWith(3, 2_000);
@@ -679,6 +683,30 @@ describe("background Moodle session source", () => {
     } finally {
       readCache.mockRestore();
     }
+  });
+
+  it("forwards a locally cached mobileToken for the same account when loading a validated session", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-session-source-token-"));
+    const baseUrl = "https://moodle.example.edu";
+    await sessionCache.writeCachedSession({
+      baseUrl,
+      cookieName: "MoodleSession",
+      cookieValue: "old-cookie",
+      sesskey: "old-sess",
+      userid: 7,
+      savedAt: Date.now(),
+      mobileToken: { wstoken: "local-ws", privatetoken: "local-pt" },
+    }, { homeDir });
+    const source = createBackgroundMoodleSessionSource({
+      homeDir,
+      validateSession: async () => ({ sesskey: "fresh-sess", userid: 7 }),
+      browserCookieProvider: async () => [{ name: "MoodleSession", value: "fresh-cookie", domain: "moodle.example.edu" }],
+    });
+
+    await expect(source.loadValidated("school", baseUrl)).resolves.toMatchObject({
+      cookieValue: "fresh-cookie",
+      mobileToken: { wstoken: "local-ws", privatetoken: "local-pt" },
+    });
   });
 });
 

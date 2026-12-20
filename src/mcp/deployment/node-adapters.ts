@@ -12,6 +12,7 @@ import {
   type BrowserLoginOptions,
 } from "../../auth.js";
 import { exportOktaSecrets, type OktaWorkerSecrets } from "../../okta.js";
+import { readCachedSession } from "../../session-cache.js";
 import { VERSION } from "../../version.js";
 import { DefaultClientIntegration, type DefaultConnectorOptions } from "../connectors/index.js";
 import { createDefaultCredentialStore, type DeploymentCredentials } from "../credentials/index.js";
@@ -482,13 +483,20 @@ export class DefaultMoodleSessionSource implements MoodleSessionSource {
     // that same cookie. Skip it so the replacement is a freshly validated browser cookie.
     const session = this.options.interactive === false
       ? await getAuthenticatedSession(moodleOrigin, { ...this.options, nonInteractive: true, noCache: true })
-      : await getAuthenticatedSessionWithBrowserFallback(moodleOrigin, this.options);
+      : await getAuthenticatedSessionWithBrowserFallback(moodleOrigin, { ...this.options, captureMobileToken: true });
+    // Forward any durable mobile token held locally for this account so the
+    // Worker can renew without needing a fresh-login `justloggedin` window.
+    const cached = await readCachedSession(moodleOrigin, { homeDir: this.options.homeDir, allowExpired: true }).catch(() => null);
+    const mobileToken = cached?.userid === session.userid && cached.mobileToken?.privatetoken
+      ? { wstoken: cached.mobileToken.wstoken, privatetoken: cached.mobileToken.privatetoken }
+      : undefined;
     return {
       moodleOrigin,
       cookieName: session.cookie.name,
       cookieValue: session.cookie.value,
       fingerprint: digest(`${session.cookie.name}\0${session.cookie.value}`),
       remoteRevision: null,
+      ...(mobileToken ? { mobileToken } : {}),
     };
   }
 }
@@ -533,6 +541,14 @@ export class FetchManagedWorkerClient implements ManagedWorkerClient {
         cookieName: input.session.cookieName,
         cookieValue: input.session.cookieValue,
         expectedRevision: input.expectedRevision,
+        ...(input.session.mobileToken?.privatetoken
+          ? {
+              mobileToken: {
+                wstoken: input.session.mobileToken.wstoken,
+                privatetoken: input.session.mobileToken.privatetoken,
+              },
+            }
+          : {}),
       }),
     }, isRetryableSessionUpload);
     const body = await safeJson(response);

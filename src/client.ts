@@ -108,7 +108,7 @@ export async function createMoodleClient(
         : undefined;
       return new MoodleClient(baseUrl, {
         fetchImpl: options.fetchImpl,
-        cookie: { name: cached.cookieName, value: cached.cookieValue },
+        cookie: { name: cached.cookieName, value: cached.cookieValue, ...(cached.cookieSource ? { source: cached.cookieSource } : {}) },
         sesskey: cached.sesskey,
         userid: cached.userid,
         userInfo: cached.user,
@@ -162,15 +162,22 @@ function persistenceCallbacks(
     writeSessionCache: (session) => enqueue(async () => {
       const previous = await readCachedSession(baseUrl, { ...options, allowExpired: true });
       const sameUser = previous?.userid === session.userid;
+      const now = (options.now ?? Date.now)();
+      const mobileToken = sameUser && previous?.mobileToken
+        ? previous.mobileToken.recordedAt === undefined
+          ? { ...previous.mobileToken, recordedAt: now }
+          : previous.mobileToken
+        : undefined;
       await writeCachedSession({
         ...session,
         // Client snapshots contain cookie state only. Keep renewal credentials
         // for the same account without carrying them across an account switch.
-        ...(sameUser && previous?.mobileToken ? { mobileToken: previous.mobileToken } : {}),
+        ...(session.cookieSource ? { cookieSource: session.cookieSource } : sameUser && previous?.cookieSource ? { cookieSource: previous.cookieSource } : {}),
+        ...(mobileToken ? { mobileToken } : {}),
         ...(session.siteLabels ? { siteLabels: session.siteLabels } : sameUser && previous?.siteLabels ? { siteLabels: previous.siteLabels } : {}),
         ...(session.coursesCache ? { coursesCache: session.coursesCache } : sameUser && previous?.coursesCache ? { coursesCache: previous.coursesCache } : {}),
         mobileServiceEnabled: previous?.mobileServiceEnabled,
-        savedAt: (options.now ?? Date.now)(),
+        savedAt: now,
       }, options);
     }),
     flushSessionCache: async () => {

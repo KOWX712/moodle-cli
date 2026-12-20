@@ -32,13 +32,19 @@ export { ReferenceError as MoodleReferenceError } from "./resolve.js";
 // Worker does after a remote-browser sign-in. Browser cookies, CDP and Okta are Node-only and
 // ship as `moodle-cli/sign-in`.
 export {
+  fetchMobileSiteInfo,
   fetchMobileToken,
   fetchPublicConfig,
+  loginWithMobileCredentials,
   mintSessionFromMobileToken,
+  MobileLoginError,
   parseLaunchToken,
   readSiteAuthProfile,
   type AppLogin,
+  type LaunchTokenExpectation,
   type MintedSession,
+  type MobileLoginResult,
+  type MobileSiteInfo,
   type MobileToken,
   type SessionRenewal,
   type SiteAuthProfile,

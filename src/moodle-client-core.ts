@@ -1,6 +1,6 @@
 import { htmlToStructuredContent } from "./html-utils.js";
 import { decodeHeaderText } from "./content-disposition.js";
-import { mapLimit } from "./concurrency.js";
+import { createSemaphore, mapLimit } from "./concurrency.js";
 import { listConversations, getConversation, sendMessage, markConversationRead } from "./moodle-messages-core.js";
 import { readCalendar, readCalendarMonth, calendarMonthOf } from "./moodle-calendar-core.js";
 import { resolveUnit } from "./resolve.js";
@@ -136,6 +136,7 @@ export interface MoodleClientErrorAdapter {
 }
 
 const ACTIVITY_SEARCH_BATCH_SIZE = 20;
+const AJAX_COALESCE_BATCH_SIZE = 10;
 
 export class MoodleClientCoreError extends Error {
   readonly code: string;
@@ -272,8 +273,14 @@ export class MoodleClientCore {
   private siteInfoCache?: { at: number; info: Promise<UserInfo> };
   private coursesCache?: { at: number; courses: Promise<Course[]> };
   private readonly contentsCache = new Map<number, { at: number; sections: Promise<Section[]> }>();
+  private readonly liteContentsCache = new Map<number, { at: number; sections: Promise<Section[]> }>();
   private readonly unavailable: Set<string>;
   private readonly unavailableListeners = new Set<(name: string) => void>();
+  private readonly pendingCalls = new Map<string, Array<{ args: Record<string, unknown>; resolve(value: unknown): void; reject(error: unknown): void }>>();
+  private readonly activeCallQueues = new Set<string>();
+  // Serialize HTML page scrapes so sites with strict PHP session locks never stall on
+  // concurrent authenticated GETs (file downloads use requestAbsolute directly).
+  private readonly pageFetchSemaphore = createSemaphore(1);
   private fetchImpl: typeof fetch;
   private cookie: MoodleSessionCookie;
   private sesskey: string | null;
@@ -350,7 +357,7 @@ export class MoodleClientCore {
       },
       getPage: (path, params) => this.get(path, params),
       getCourses: () => this.getCourses(),
-      getCourseContents: (courseId) => this.getCourseContents(courseId),
+      getCourseContents: (courseId) => this.getCourseContents(courseId, { includeAvailabilityReasons: false }),
       now: this.now,
       cacheTtlMs: this.cacheTtlMs,
       readCache: this.readCache,
@@ -406,6 +413,7 @@ export class MoodleClientCore {
     this.coursesCache = undefined;
     this.resolvedCourses = undefined;
     this.contentsCache.clear();
+    this.liteContentsCache.clear();
     this.gradeOverviewCache = undefined;
     this.forum.clearCache();
   }
@@ -575,28 +583,41 @@ export class MoodleClientCore {
 
   // One command asks for the same unit's sections from several places (resolution,
   // forum listing, screens); fetch once per client and let a failure retry next time.
-  async getCourseContents(courseId: number): Promise<Section[]> {
+  async getCourseContents(courseId: number, options: { includeAvailabilityReasons?: boolean } = {}): Promise<Section[]> {
+    const includeAvailabilityReasons = options.includeAvailabilityReasons ?? true;
     const now = this.now();
-    const cached = this.contentsCache.get(courseId);
+    const fullCached = this.contentsCache.get(courseId);
+    if (fullCached && now - fullCached.at <= this.cacheTtlMs) {
+      try {
+        return await fullCached.sections;
+      } catch (error) {
+        if (this.contentsCache.get(courseId)?.sections === fullCached.sections) this.contentsCache.delete(courseId);
+        throw error;
+      }
+    }
+    const cache = includeAvailabilityReasons ? this.contentsCache : this.liteContentsCache;
+    const cached = cache.get(courseId);
     const pending = cached && now - cached.at <= this.cacheTtlMs
       ? cached.sections
-      : this.fetchCourseContents(courseId);
+      : this.fetchCourseContents(courseId, includeAvailabilityReasons);
     if (!cached || cached.sections !== pending) {
-      this.contentsCache.set(courseId, { at: now, sections: pending });
+      cache.set(courseId, { at: now, sections: pending });
     }
     try {
       return await pending;
     } catch (error) {
-      if (this.contentsCache.get(courseId)?.sections === pending) this.contentsCache.delete(courseId);
+      if (cache.get(courseId)?.sections === pending) cache.delete(courseId);
       throw error;
     }
   }
 
-  private async fetchCourseContents(courseId: number): Promise<Section[]> {
-    return this.cachedRead("courseContents", String(courseId), READ_CACHE_TTL_MS.courseContents, async () => {
+  private async fetchCourseContents(courseId: number, includeAvailabilityReasons = true): Promise<Section[]> {
+    const cacheKey = includeAvailabilityReasons ? String(courseId) : `${courseId}:lite`;
+    return this.cachedRead("courseContents", cacheKey, READ_CACHE_TTL_MS.courseContents, async () => {
       await this.ensureSession();
       try {
-        return this.fillAvailabilityReasons(courseId, parseCourseContents(await this.call(FUNC_GET_COURSE_CONTENTS, { courseid: courseId })));
+        const sections = parseCourseContents(await this.call(FUNC_GET_COURSE_CONTENTS, { courseid: courseId }));
+        return includeAvailabilityReasons ? this.fillAvailabilityReasons(courseId, sections) : sections;
       } catch (error) {
         if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") {
           throw error;
@@ -607,7 +628,7 @@ export class MoodleClientCore {
           await this.call(FUNC_GET_COURSE_FORMAT_STATE, { courseid: courseId }),
           this.baseUrl,
         );
-        if (sections.length) return this.fillAvailabilityReasons(courseId, sections);
+        if (sections.length) return includeAvailabilityReasons ? this.fillAvailabilityReasons(courseId, sections) : sections;
       } catch (error) {
         if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") {
           throw error;
@@ -901,49 +922,55 @@ export class MoodleClientCore {
       { methodname: FUNC_GET_UNREAD_CONVERSATION_COUNTS, args: { userid: this.userid } },
     ]);
     const [coursesData, todoData, notifications, counts, unread] = results;
-    const userPromise = this.userInfo?.fullname ? Promise.resolve(this.userInfo) : this.getSiteInfo();
-    const coursesPromise = coursesData?.ok ? Promise.resolve(parseCourses(coursesData.data)) : this.getCourses();
     const batchedTodo = todoData?.ok ? parseTodoPayload(todoData.data) : [];
     const visibleTodo = batchedTodo.filter(item => !item.overdue || item.actionable);
-    const todoPromise = todoData?.ok
-      ? batchedTodo.length >= todoLimit && visibleTodo.length < todoLimit
-        ? this.getTodo(todoLimit, todoDays)
-        : Promise.resolve(visibleTodo)
-      : todoData && todoData.error.moodleErrorCode !== "servicenotavailable"
-        ? Promise.reject(todoData.error)
-        : this.getTodo(todoLimit, todoDays);
     const alertResults = [notifications, counts, unread];
     const alertFailureIndex = alertResults.findIndex((result) => result !== undefined && !result.ok);
     const alertFailure = alertFailureIndex >= 0 ? alertResults[alertFailureIndex] : undefined;
-    const alertsPromise = alertFailure && !alertFailure.ok
-      ? Promise.reject(alertFailure.error)
-      : alertResults.every((result) => result?.ok)
-        ? Promise.resolve(parseAlertSummary(
-            notifications && notifications.ok ? notifications.data : undefined,
-            counts && counts.ok ? counts.data : undefined,
-            unread && unread.ok ? unread.data : undefined,
-          ))
-        : this.getAlerts(alertsLimit);
-    const settled = await Promise.allSettled([userPromise, coursesPromise, todoPromise, alertsPromise, this.getCalendar(todoDays ?? 14)] as const);
-    const labels = [
-      "user",
-      "courses",
-      "todo",
-      alertFailureIndex >= 0
-        ? ["notifications", "conversation counts", "unread conversation counts"][alertFailureIndex]!
-        : "alerts",
-      "calendar",
-    ];
-    const errors = settled.flatMap((result, index) => result.status === "rejected"
-      ? [`${labels[index]}: ${errorMessage(result.reason)}`]
-      : []);
-    const [userResult, coursesResult, todoResult, alertsResult, calendarResult] = settled;
+    const errors: string[] = [];
+    const capture = async <T>(label: string, load: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> => {
+      try {
+        return { ok: true, value: await load() };
+      } catch (error) {
+        errors.push(`${label}: ${errorMessage(error)}`);
+        return { ok: false };
+      }
+    };
+    // Resolve unfulfilled sources in order: avoids firing up to 5 concurrent
+    // authenticated requests when a truncated batch falls back, and populates
+    // userInfo.timezone before reading the calendar.
+    const userResult = await capture("user", () => (this.userInfo?.fullname ? Promise.resolve(this.userInfo) : this.getSiteInfo()));
+    const coursesResult = await capture("courses", () => (coursesData?.ok ? Promise.resolve(parseCourses(coursesData.data)) : this.getCourses()));
+    const todoResult = await capture("todo", () => (
+      todoData?.ok
+        ? batchedTodo.length >= todoLimit && visibleTodo.length < todoLimit
+          ? this.getTodo(todoLimit, todoDays)
+          : Promise.resolve(visibleTodo)
+        : todoData && todoData.error.moodleErrorCode !== "servicenotavailable"
+          ? Promise.reject(todoData.error)
+          : this.getTodo(todoLimit, todoDays)
+    ));
+    const alertsLabel = alertFailureIndex >= 0
+      ? ["notifications", "conversation counts", "unread conversation counts"][alertFailureIndex]!
+      : "alerts";
+    const alertsResult = await capture(alertsLabel, () => (
+      alertFailure && !alertFailure.ok
+        ? Promise.reject(alertFailure.error)
+        : alertResults.every((result) => result?.ok)
+          ? Promise.resolve(parseAlertSummary(
+              notifications && notifications.ok ? notifications.data : undefined,
+              counts && counts.ok ? counts.data : undefined,
+              unread && unread.ok ? unread.data : undefined,
+            ))
+          : this.getAlerts(alertsLimit)
+    ));
+    const calendarResult = await capture("calendar", () => this.getCalendar(todoDays ?? 14));
     return {
-      user: userResult.status === "fulfilled" ? userResult.value : this.userInfo!,
-      courses: coursesResult.status === "fulfilled" ? coursesResult.value : [],
-      todo: todoResult.status === "fulfilled" ? todoResult.value : [],
-      ...(alertsResult.status === "fulfilled" ? { alerts: alertsResult.value } : {}),
-      ...(calendarResult.status === "fulfilled" ? { calendar: calendarResult.value } : {}),
+      user: userResult.ok ? userResult.value : this.userInfo!,
+      courses: coursesResult.ok ? coursesResult.value : [],
+      todo: todoResult.ok ? todoResult.value : [],
+      ...(alertsResult.ok ? { alerts: alertsResult.value } : {}),
+      ...(calendarResult.ok ? { calendar: calendarResult.value } : {}),
       errors,
     };
   }
@@ -1062,51 +1089,44 @@ export class MoodleClientCore {
   }
 
   async getAssignment(id: number, options: { includeLimits?: boolean } = {}): Promise<Assignment> {
-    const [html, labels] = await Promise.all([this.getActivityPage(ASSIGN_VIEW_PATH, "assign", id), this.siteLabels()]);
+    const html = await this.getActivityPage(ASSIGN_VIEW_PATH, "assign", id);
+    const labels = await this.siteLabels();
     const root = parseMainHtml(html);
     const assignment = parseAssignmentHtml(root, id, this.baseUrl, labels);
     const month = !assignment.due_at ? calendarMonthOf(assignment.due_pretty, this.userInfo?.lang) : undefined;
     const commentUrl = assignment.submission ? assignmentCommentUrl(root, this.baseUrl) : null;
     const shouldFetchLimits = options.includeLimits !== false && html.includes("editsubmission");
 
-    const tasks: Array<Promise<void>> = [];
     if (month) {
-      tasks.push((async () => {
-        try {
-          const events = await readCalendarMonth((name, args) => this.call(name, args), this.baseUrl, month.year, month.month, assignment.course_id || undefined);
-          const baseOrigin = new URL(this.baseUrl).origin;
-          const assignPathname = new URL(assignment.url).pathname;
-          const matching = events.filter(event => {
-            const url = new URL(event.url);
-            return event.event_type === "due" && url.origin === baseOrigin && url.pathname === assignPathname && Number(url.searchParams.get("id")) === id;
-          });
-          const dates = new Set(matching.map(event => event.starts_at));
-          if (dates.size === 1) assignment.due_at = new Date(matching[0].starts_at * 1000).toISOString();
-        } catch (error) {
-          // Best effort: a refused or mismatched month leaves the page's own date in place.
-          if (this.errors.isLoginRequired(error) || !this.errors.isApi(error)) throw error;
-        }
-      })());
+      try {
+        const events = await readCalendarMonth((name, args) => this.call(name, args), this.baseUrl, month.year, month.month, assignment.course_id || undefined);
+        const baseOrigin = new URL(this.baseUrl).origin;
+        const assignPathname = new URL(assignment.url).pathname;
+        const matching = events.filter(event => {
+          const url = new URL(event.url);
+          return event.event_type === "due" && url.origin === baseOrigin && url.pathname === assignPathname && Number(url.searchParams.get("id")) === id;
+        });
+        const dates = new Set(matching.map(event => event.starts_at));
+        if (dates.size === 1) assignment.due_at = new Date(matching[0].starts_at * 1000).toISOString();
+      } catch (error) {
+        // Best effort: a refused or mismatched month leaves the page's own date in place.
+        if (this.errors.isLoginRequired(error) || !this.errors.isApi(error)) throw error;
+      }
     }
     // Limits belong to the edit form; locked submissions should remain readable.
     if (shouldFetchLimits) {
-      tasks.push((async () => {
-        try {
-          const editHtml = await this.getAbsolute(`${this.baseUrl}${ASSIGN_VIEW_PATH}?id=${id}&action=editsubmission`);
-          const form = parseSubmissionForm(editHtml, { baseUrl: this.baseUrl, fail: message => this.errors.api(message) });
-          assignment.limits = describeLimits(form);
-        } catch (error) {
-          if (!this.errors.isApi(error) || this.errors.isLoginRequired(error)) throw error;
-        }
-      })());
+      try {
+        const editHtml = await this.getAbsolute(`${this.baseUrl}${ASSIGN_VIEW_PATH}?id=${id}&action=editsubmission`);
+        const form = parseSubmissionForm(editHtml, { baseUrl: this.baseUrl, fail: message => this.errors.api(message) });
+        assignment.limits = describeLimits(form);
+      } catch (error) {
+        if (!this.errors.isApi(error) || this.errors.isLoginRequired(error)) throw error;
+      }
     }
     if (commentUrl && assignment.submission) {
-      tasks.push((async () => {
-        const commentsHtml = await this.getAbsolute(commentUrl);
-        assignment.submission!.comments = parseAssignmentHtml(commentsHtml, id, this.baseUrl, labels).submission?.comments ?? [];
-      })());
+      const commentsHtml = await this.getAbsolute(commentUrl);
+      assignment.submission.comments = parseAssignmentHtml(commentsHtml, id, this.baseUrl, labels).submission?.comments ?? [];
     }
-    if (tasks.length) await Promise.all(tasks);
     return assignment;
   }
 
@@ -1124,7 +1144,8 @@ export class MoodleClientCore {
   }
 
   async getQuiz(id: number): Promise<Quiz> {
-    const [html, labels] = await Promise.all([this.getActivityPage(QUIZ_VIEW_PATH, "quiz", id), this.siteLabels()]);
+    const html = await this.getActivityPage(QUIZ_VIEW_PATH, "quiz", id);
+    const labels = await this.siteLabels();
     return parseQuizHtml(html, id, this.baseUrl, labels);
   }
 
@@ -1164,7 +1185,8 @@ export class MoodleClientCore {
   async getQuizAttempt(attemptId: number): Promise<QuizAttemptReview> {
     await this.ensureSession();
     // Without showall Moodle pages a long review and the later questions would be silently missing.
-    const [html, labels] = await Promise.all([this.get(QUIZ_REVIEW_PATH, { attempt: attemptId, showall: 1 }), this.siteLabels()]);
+    const html = await this.get(QUIZ_REVIEW_PATH, { attempt: attemptId, showall: 1 });
+    const labels = await this.siteLabels();
     return parseQuizReviewHtml(html, attemptId, this.baseUrl, labels);
   }
 
@@ -1311,10 +1333,31 @@ export class MoodleClientCore {
       } catch (error) {
         if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") throw error;
       }
-      const candidates = await this.getForums(courseId);
-      // Bounded sliding-window fan-out: the forum pages are cached for the discussion listing that follows.
-      const flags = await mapLimit(candidates, 6, (forum) => this.forum.isNewsForum(forum.id));
-      return candidates.filter((_, index) => flags[index]);
+      // Moodle enforces at most one type="news" (Announcements) forum per course, normally
+      // in section 0. Check only available forums per course in section order and stop once
+      // each course's news forum is found to avoid probing dozens of restricted or tutorial forums.
+      const allSections = await mapLimit(units, 6, (unit) => this.getCourseContents(unit.id, { includeAvailabilityReasons: false }));
+      const found: ForumActivityRef[] = [];
+      for (const [index, unit] of units.entries()) {
+        const candidates = allSections[index]!.flatMap((section) =>
+          section.activities
+            .filter((activity) => activity.modname === "forum" && activity.available !== false)
+            .map((activity) => ({
+              id: activity.id,
+              name: activity.name,
+              course_id: unit.id,
+              course_name: unit.fullname || unit.shortname,
+              url: activity.url,
+            })),
+        );
+        for (const forum of candidates) {
+          if (await this.forum.isNewsForum(forum.id)) {
+            found.push(forum);
+            break;
+          }
+        }
+      }
+      return found;
     });
   }
 
@@ -1404,9 +1447,113 @@ export class MoodleClientCore {
     return this.callBatchInternal(requests, true);
   }
 
-  private async call(functionName: string, args: Record<string, unknown> = {}): Promise<unknown> {
-    const [result] = await this.callBatchValues([{ methodname: functionName, args }]);
-    return result;
+  // Coalesce concurrent calls to the same AJAX method into one Moodle batch POST and
+  // serialize per method so fan-outs (home, find, calendar, news) travel in a single
+  // round-trip instead of colliding on Moodle's per-session PHP lock.
+  private call(functionName: string, args: Record<string, unknown> = {}): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      let queue = this.pendingCalls.get(functionName);
+      if (!queue) {
+        queue = [];
+        this.pendingCalls.set(functionName, queue);
+      }
+      queue.push({ args, resolve, reject });
+      if (!this.activeCallQueues.has(functionName)) {
+        this.activeCallQueues.add(functionName);
+        queueMicrotask(() => {
+          void this.drainCallQueue(functionName);
+        });
+      }
+    });
+  }
+
+  private async drainCallQueue(functionName: string): Promise<void> {
+    try {
+      while (true) {
+        const queue = this.pendingCalls.get(functionName);
+        if (!queue?.length) {
+          this.pendingCalls.delete(functionName);
+          return;
+        }
+        const chunk = queue.splice(0, AJAX_COALESCE_BATCH_SIZE);
+        if (!queue.length) this.pendingCalls.delete(functionName);
+        await this.dispatchCoalescedCalls(functionName, chunk);
+      }
+    } finally {
+      this.activeCallQueues.delete(functionName);
+      if (this.pendingCalls.get(functionName)?.length && !this.activeCallQueues.has(functionName)) {
+        this.activeCallQueues.add(functionName);
+        queueMicrotask(() => {
+          void this.drainCallQueue(functionName);
+        });
+      }
+    }
+  }
+
+  private async dispatchCoalescedCalls(
+    functionName: string,
+    chunk: Array<{ args: Record<string, unknown>; resolve(value: unknown): void; reject(error: unknown): void }>,
+  ): Promise<void> {
+    if (chunk.length === 1) {
+      const [single] = chunk;
+      try {
+        const [result] = await this.callBatchValues([{ methodname: functionName, args: single!.args }]);
+        single!.resolve(result);
+      } catch (error) {
+        single!.reject(error);
+      }
+      return;
+    }
+    let remaining = chunk;
+    while (remaining.length) {
+      let results: OptionalAjaxBatchResult[];
+      try {
+        results = await this.callBatchInternal(
+          remaining.map((item) => ({ methodname: functionName, args: item.args })),
+          true,
+        );
+      } catch (error) {
+        for (const item of remaining) item.reject(error);
+        return;
+      }
+      let handled = 0;
+      let loginError: MoodleApiErrorLike | undefined;
+      const unresolved: typeof remaining = [];
+      for (const [index, item] of remaining.entries()) {
+        const result = results[index];
+        if (result === undefined) {
+          unresolved.push(item);
+          continue;
+        }
+        handled += 1;
+        if (result.ok) {
+          item.resolve(result.data);
+        } else {
+          if (!loginError && this.errors.isLoginRequired(result.error)) loginError = result.error;
+          item.reject(result.error);
+        }
+      }
+      if (!unresolved.length) return;
+      // Moodle truncates a batch at its first failing item; if the service itself was
+      // disabled or the session expired, reject the truncated siblings without re-sending.
+      if (this.unavailable.has(functionName)) {
+        for (const item of unresolved) {
+          this.noteIfUnavailable(functionName);
+          item.reject(this.errors.api(`${functionName} is disabled on this site.`, "servicenotavailable"));
+        }
+        return;
+      }
+      if (loginError) {
+        for (const item of unresolved) item.reject(loginError);
+        return;
+      }
+      if (handled === 0) {
+        const error = this.errors.api("Moodle returned an incomplete AJAX batch response at index 0.", "incompletebatch");
+        for (const item of unresolved) item.reject(error);
+        return;
+      }
+      remaining = unresolved;
+    }
   }
 
   private async callBatchValues(requests: AjaxCall[]): Promise<unknown[]> {
@@ -1444,7 +1591,8 @@ export class MoodleClientCore {
     const payload = requests.map((request, index) => ({ index, methodname: request.methodname, args: request.args ?? {} }));
     const sentGeneration = this.authGeneration;
     const sentCookie = this.cookie;
-    const response = await fetchWithSession(`${this.baseUrl}${AJAX_SERVICE_PATH}?sesskey=${encodeURIComponent(this.sesskey ?? "")}&info=${requests.map((request) => request.methodname).join(",")}`, {
+    const info = [...new Set(requests.map((request) => request.methodname))].join(",");
+    const response = await fetchWithSession(`${this.baseUrl}${AJAX_SERVICE_PATH}?sesskey=${encodeURIComponent(this.sesskey ?? "")}&info=${info}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -1519,7 +1667,7 @@ export class MoodleClientCore {
   }
 
   private async getAbsolute(url: string): Promise<string> {
-    return (await this.requestAbsolute(url)).text();
+    return this.pageFetchSemaphore.run(async () => (await this.requestAbsolute(url)).text());
   }
 
   private async requestAbsoluteInternal(url: string, init: RequestInit, allowRetry: boolean, allowErrorStatus = false): Promise<Response> {

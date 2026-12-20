@@ -50,6 +50,13 @@ describe("readSecretLine", () => {
     await expect(promise).resolves.toBe("line1\nline2");
   });
 
+  it("preserves surrounding whitespace when trim is disabled", async () => {
+    const input = fakeTty();
+    const promise = readSecretLine(input, nullOut, "password: ", { trim: false });
+    input.emit("data", Buffer.from(" secret \r"));
+    await expect(promise).resolves.toBe(" secret ");
+  });
+
   it("reads and trims a non-TTY (piped) stream", async () => {
     async function* piped() {
       yield Buffer.from("MoodleSession=xyz\n");

@@ -1,3 +1,6 @@
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { MoodleClient } from "../src/client.js";
 import { createMoodleGateway } from "../src/mcp/gateway.js";
@@ -6,6 +9,7 @@ import { calendarMonthData, calendarMonthHtml } from "./fixtures/calendar-view.j
 import { runCli } from "../src/cli.js";
 
 const baseUrl = "https://moodle.example.edu";
+const tempHome = () => mkdtemp(join(tmpdir(), "moodle-cli-messages-calendar-"));
 const user = { userid: 7, username: "student", fullname: "A Student", sitename: "Moodle", siteurl: baseUrl };
 function clientWith(handler: (name: string, args: Record<string, unknown>) => unknown) {
   const requests: Array<{ methodname: string; args: Record<string, unknown> }> = [];
@@ -98,7 +102,7 @@ describe("profile timezone through CLI and MCP", () => {
     try {
       for (const args of [["messages", "show", "2"], ["calendar"]]) {
         let output = "";
-        expect(await runCli(["node", "moodle", ...args, "--table"], { env: { MOODLE_BASE_URL: baseUrl, MOODLE_SESSION: "test" }, fetchImpl, stdout: { write: (text: string) => { output += text; return true; } }, stderr: { write: () => true } })).toBe(0);
+        expect(await runCli(["node", "moodle", ...args, "--table"], { env: { MOODLE_BASE_URL: baseUrl, MOODLE_SESSION: "test" }, homeDir: await tempHome(), fetchImpl, stdout: { write: (text: string) => { output += text; return true; } }, stderr: { write: () => true } })).toBe(0);
         expect(output).toContain("Mon 19 Oct, 01:00");
       }
       const client = new MoodleClient(baseUrl, { cookie: { name: "MoodleSession", value: "test" }, sesskey: "test", userid: 7, fetchImpl });
@@ -192,7 +196,7 @@ describe("calendar through MoodleClient and CLI", () => {
     const fetchImpl = vi.fn(async () => { throw new Error("Dry runs must not call Moodle"); });
     for (const args of [["messages", "send", "user:8", "Hello"], ["messages", "read", "--all"], ["alerts", "read", "--all"]]) {
       let output = "";
-      expect(await runCli(["node", "moodle", ...args, "--dry-run", "--json"], { fetchImpl, env: { MOODLE_BASE_URL: baseUrl }, stdout: { write: (text: string) => { output += text; return true; } }, stderr: { write: () => true } })).toBe(0);
+      expect(await runCli(["node", "moodle", ...args, "--dry-run", "--json"], { fetchImpl, env: { MOODLE_BASE_URL: baseUrl }, homeDir: await tempHome(), stdout: { write: (text: string) => { output += text; return true; } }, stderr: { write: () => true } })).toBe(0);
       expect(JSON.parse(output)).toHaveProperty("planned");
     }
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -203,7 +207,7 @@ describe("calendar through MoodleClient and CLI", () => {
     const fetchImpl: typeof fetch = async (_url, init) => init?.method === "POST"
       ? Response.json((JSON.parse(String(init.body)) as Array<{ args: Record<string, unknown> }>).map(({ args }, index) => ({ index, error: false, data: calendarMonthData({ weeks: [{ days: [{ events: [{ id: 1, name: "Tomorrow", timestart: now + 86400 }, { id: 2, name: "Next week", timestart: now + 86400 * 7 }] }] }] }, args) })))
       : new Response(calendarMonthHtml() + '<script>M.cfg = {"sesskey":"test","userId":7};</script><body id="page-my-index"></body>');
-    expect(await runCli(["node", "moodle", "calendar", "--days", "2", "--json", "--no-cache"], { env: { MOODLE_BASE_URL: baseUrl, MOODLE_SESSION: "test" }, fetchImpl, stdout: { write: (text: string) => { output += text; return true; } }, stderr: { write: () => true } })).toBe(0);
+    expect(await runCli(["node", "moodle", "calendar", "--days", "2", "--json", "--no-cache"], { env: { MOODLE_BASE_URL: baseUrl, MOODLE_SESSION: "test" }, homeDir: await tempHome(), fetchImpl, stdout: { write: (text: string) => { output += text; return true; } }, stderr: { write: () => true } })).toBe(0);
     expect(JSON.parse(output)).toMatchObject({ events: [{ id: 1, name: "Tomorrow" }], total: 1 });
   });
   it("prints an importable iCalendar stream with escaped text and folded UTF-8 lines", async () => {
@@ -213,7 +217,7 @@ describe("calendar through MoodleClient and CLI", () => {
     const fetchImpl: typeof fetch = async (_url, init) => init?.method === "POST"
       ? Response.json((JSON.parse(String(init.body)) as Array<{ args: Record<string, unknown> }>).map(({ args }, index) => ({ index, error: false, data: calendarMonthData(fixture, args) })))
       : new Response(calendarMonthHtml() + '<script>M.cfg = {"sesskey":"test","userId":7};</script><body id="page-my-index"></body>');
-    const result = await runCli(["node", "moodle", "calendar", "--ics", "--no-cache"], { env: { MOODLE_BASE_URL: baseUrl, MOODLE_SESSION: "test" }, fetchImpl, stdout: { write: (text: string) => { output += text; return true; } }, stderr: { write: () => true } });
+    const result = await runCli(["node", "moodle", "calendar", "--ics", "--no-cache"], { env: { MOODLE_BASE_URL: baseUrl, MOODLE_SESSION: "test" }, homeDir: await tempHome(), fetchImpl, stdout: { write: (text: string) => { output += text; return true; } }, stderr: { write: () => true } });
     expect(result).toBe(0);
     expect(output).toContain("BEGIN:VCALENDAR\r\n");
     expect(output).toContain("SUMMARY:Dentist\\; check\\,");

@@ -11,6 +11,7 @@ export const INTERNAL_PAIR_PATH = "/internal/pair";
 
 export interface AuthBrokerStateLike {
   storage: OAuthStorage;
+  waitUntil?(promise: Promise<unknown>): void;
 }
 
 export interface AuthBrokerEnv {
@@ -26,6 +27,7 @@ export interface AuthBrokerDependencies {
   now?: () => number;
   browser?: LoginBrowser;
   adopt?: OwnerLoginOptions["adopt"];
+  fetchImpl?: typeof fetch;
   /** The data:image/ URI shown on sign-in and approval pages. */
   icon?: () => Promise<string | undefined>;
 }
@@ -51,6 +53,7 @@ export class AuthBroker {
   private readonly now: () => number;
   private readonly browser?: LoginBrowser;
   private readonly adopt?: OwnerLoginOptions["adopt"];
+  private readonly fetchImpl?: typeof fetch;
   private readonly icon: () => Promise<string | undefined>;
   private pending: Promise<unknown> = Promise.resolve();
   private verifiedOwnerCredential?: string;
@@ -61,8 +64,13 @@ export class AuthBroker {
     dependencies: AuthBrokerDependencies = {},
   ) {
     this.now = dependencies.now ?? Date.now;
-    this.browser = dependencies.browser ?? (env.BROWSER ? createBrowserRunLogin(env.BROWSER) : undefined);
+    this.browser = dependencies.browser ?? (env.BROWSER ? createBrowserRunLogin(env.BROWSER, {
+      ...(state.waitUntil ? { waitUntil: (promise) => state.waitUntil!(promise) } : {}),
+    }) : undefined);
     this.adopt = dependencies.adopt ?? (env.SESSION_BROKER ? createSessionAdopter(env.SESSION_BROKER) : undefined);
+    // Use global fetch in production Workers; when a test injects a fake browser
+    // without fetchImpl, leave network probing off unless the test enables it.
+    this.fetchImpl = dependencies.fetchImpl ?? (dependencies.browser ? undefined : (input, init) => fetch(input, init));
     this.icon = dependencies.icon ?? (() => moodleIcon(env.MOODLE_ORIGIN));
   }
 
@@ -132,6 +140,7 @@ export class AuthBroker {
       ...(this.env.MOODLE_ORIGIN ? { moodleOrigin: this.env.MOODLE_ORIGIN.replace(/\/+$/u, "") } : {}),
       ...(this.browser ? { browser: this.browser } : {}),
       ...(this.adopt ? { adopt: this.adopt } : {}),
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
     });
     const router = createOAuthRouter({
       storage: this.state.storage,

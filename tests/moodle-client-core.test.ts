@@ -321,6 +321,94 @@ describe("runtime-neutral Moodle client core", () => {
     }));
   });
 
+  it("coalesces concurrent same-method AJAX calls and recovers from partial batch truncation", async () => {
+    const posts: Array<{ info: string | null; count: number; ids: number[] }> = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      const body = JSON.parse(String(init?.body)) as Array<{ index: number; methodname: string; args: { courseid: number } }>;
+      posts.push({ info: url.searchParams.get("info"), count: body.length, ids: body.map((c) => c.args.courseid) });
+      if (body[0]?.methodname === "core_course_get_contents") {
+        // Moodle stops a batch at the first failing item.
+        return Response.json([{ index: 0, error: true, exception: { message: "Disabled", errorcode: "servicenotavailable" } }]);
+      }
+      const envelope: unknown[] = [];
+      for (const call of body) {
+        if (call.args.courseid === 2) {
+          envelope.push({ index: call.index, error: true, exception: { message: "Access denied", errorcode: "requireloginerror" } });
+          break;
+        }
+        envelope.push({
+          index: call.index,
+          error: false,
+          data: JSON.stringify({
+            section: [{ id: String(call.args.courseid * 10), section: 1, title: `Course ${call.args.courseid}`, cmlist: [] }],
+            cm: [],
+          }),
+        });
+      }
+      return Response.json(envelope);
+    });
+    const client = createMoodleClientCore(BASE_URL, {
+      cookie: { name: "MoodleSession", value: "session" },
+      sesskey: "sess",
+      userid: 7,
+      fetchImpl,
+    });
+
+    const settled = await Promise.allSettled([1, 2, 3].map((id) => client.getCourseContents(id, { includeAvailabilityReasons: false })));
+
+    expect(settled[0]).toMatchObject({ status: "fulfilled", value: [expect.objectContaining({ name: "Course 1" })] });
+    expect(settled[1]).toMatchObject({ status: "rejected", reason: expect.objectContaining({ moodleErrorCode: "requireloginerror" }) });
+    expect(settled[2]).toMatchObject({ status: "fulfilled", value: [expect.objectContaining({ name: "Course 3" })] });
+    // One coalesced POST learns servicenotavailable for all 3; one coalesced POST hits course 2's
+    // error and truncates course 3; one retry POST resolves course 3.
+    expect(posts).toEqual([
+      { info: "core_course_get_contents", count: 3, ids: [1, 2, 3] },
+      { info: "core_courseformat_get_state", count: 3, ids: [1, 2, 3] },
+      { info: "core_courseformat_get_state", count: 1, ids: [3] },
+    ]);
+  });
+
+  it("skips course-page restriction scrapes for lite reads without poisoning full reads", async () => {
+    let coursePageLoads = 0;
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/course/view.php") {
+        coursePageLoads += 1;
+        return new Response(
+          '<li id="section-1" class="section main" data-for="section" data-id="94" data-number="1"><h3 class="sectionname">Week 1</h3><ul class="section"><li id="module-150" class="activity assign modtype_assign" data-for="cmitem" data-id="150"><div class="activityname"><span class="instancename">Locked Task</span></div><div class="availabilityinfo">Available from Friday</div></li></ul></li>',
+          { headers: { "content-type": "text/html" } },
+        );
+      }
+      const body = JSON.parse(String(init?.body)) as Array<{ methodname: string }>;
+      if (body[0]?.methodname === "core_course_get_contents") {
+        return Response.json([{ index: 0, error: true, exception: { message: "Disabled", errorcode: "servicenotavailable" } }]);
+      }
+      return Response.json([{
+        index: 0,
+        error: false,
+        data: JSON.stringify({
+          section: [{ id: "94", section: 1, title: "Week 1", cmlist: ["150"] }],
+          cm: [{ id: "150", sectionid: "94", name: "Locked Task", module: "assign", visible: true, uservisible: false, hascmrestrictions: true }],
+        }),
+      }]);
+    });
+    const client = createMoodleClientCore(BASE_URL, {
+      cookie: { name: "MoodleSession", value: "session" },
+      sesskey: "sess",
+      userid: 7,
+      fetchImpl,
+    });
+
+    const lite = await client.getCourseContents(16, { includeAvailabilityReasons: false });
+    expect(lite[0]?.activities[0]).toMatchObject({ id: 150, available: false });
+    expect(coursePageLoads).toBe(0);
+
+    const full = await client.getCourseContents(16);
+    expect(full[0]?.activities[0]).toMatchObject({ id: 150, available: false, availability_reason: "Available from Friday" });
+    expect(coursePageLoads).toBe(1);
+  });
+
   it("keeps the complete core import graph Worker-safe", () => {
     const files = localImportGraph(resolve("src/moodle-client-core.ts"));
     const graph = files.map((file) => `${file}\n${readFileSync(file, "utf8")}`).join("\n");

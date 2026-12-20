@@ -35,11 +35,24 @@ export interface AuthStatus {
   cache_age_minutes: number | null;
   session_alive: boolean | null;
   session_time_remaining_seconds: number | null;
+  /** When the server session times out, derived from the remaining seconds above. */
+  session_expires_at: string | null;
   keepalive_installed: boolean;
   keepalive_plist_path: string;
   /** The site's mobile web service: null until a sign-in has asked. */
   mobile_service: boolean | null;
   renewal: SessionRenewal;
+  /** Whether the cache holds the private token that enables unattended cookie renewal. */
+  renewal_token_present: boolean;
+  /** When this CLI first recorded the token locally; Moodle does not expose its issuance time. */
+  renewal_token_recorded_at: string | null;
+  renewal_token_age_seconds: number | null;
+  /** Moodle exposes no token lifetime, so a held token's expiry is always unknown here. */
+  renewal_token_expiry: "unknown" | null;
+  /** Moodle reuses the existing token when minting a session cookie. */
+  renewal_rotates_token: boolean;
+  /** Reusing a token does not extend its fixed expiry. */
+  renewal_extends_token: boolean;
 }
 
 export interface KeepaliveInstallResult {
@@ -147,7 +160,12 @@ export async function keepAliveOnce(baseUrl: string, options: KeepaliveOptions =
         options.fetchImpl ?? fetch,
       );
   if (touch.alive === true) {
-    await writeCachedSession({ ...session, savedAt: (options.now ?? Date.now)() }, { homeDir: options.homeDir });
+    const now = (options.now ?? Date.now)();
+    await writeCachedSession({
+      ...session,
+      ...(session.mobileToken ? { mobileToken: withRecordedAt(session.mobileToken, now) } : {}),
+      savedAt: now,
+    }, { homeDir: options.homeDir });
     return { status: "renewed", time_remaining_seconds: touch.timeRemainingSeconds };
   }
   if (touch.alive === null) {
@@ -198,19 +216,28 @@ async function renewViaMobileToken(
   const result = await mintValidatedSession(baseUrl, session, { fetch: options.fetchImpl }).catch(() => null);
   if (!result) return null;
 
+  const now = (options.now ?? Date.now)();
   await writeCachedSession(
     {
       ...session,
+      ...(session.mobileToken ? { mobileToken: withRecordedAt(session.mobileToken, now) } : {}),
       cookieInvalidated: false,
       cookieName: result.cookie.name,
       cookieValue: result.cookie.value,
       cookieSource: result.cookie.source,
       sesskey: result.context.sesskey,
-      savedAt: (options.now ?? Date.now)(),
+      savedAt: now,
     },
     { homeDir: options.homeDir },
   );
   return { status: "reauthenticated", time_remaining_seconds: null };
+}
+
+function withRecordedAt(
+  token: NonNullable<CachedSession["mobileToken"]>,
+  now: number,
+): NonNullable<CachedSession["mobileToken"]> {
+  return token.recordedAt === undefined ? { ...token, recordedAt: now } : token;
 }
 
 export async function getAuthStatus(baseUrl: string, options: KeepaliveOptions = {}): Promise<AuthStatus> {
@@ -228,10 +255,17 @@ export async function getAuthStatus(baseUrl: string, options: KeepaliveOptions =
       cache_age_minutes: null,
       session_alive: null,
       session_time_remaining_seconds: null,
+      session_expires_at: null,
       keepalive_installed: keepalive.installed,
       keepalive_plist_path: keepalive.plist_path,
       mobile_service: null,
       renewal: "sign_in",
+      renewal_token_present: false,
+      renewal_token_recorded_at: null,
+      renewal_token_age_seconds: null,
+      renewal_token_expiry: null,
+      renewal_rotates_token: false,
+      renewal_extends_token: false,
     };
   }
 
@@ -244,17 +278,31 @@ export async function getAuthStatus(baseUrl: string, options: KeepaliveOptions =
         options.fetchImpl ?? fetch,
         false,
       );
+  const nowMs = now();
+  const recordedAt = session.mobileToken?.privatetoken && typeof session.mobileToken.recordedAt === "number"
+    ? session.mobileToken.recordedAt
+    : null;
+  const sessionExpiresAt = touch.alive === true && touch.timeRemainingSeconds !== null
+    ? new Date(nowMs + touch.timeRemainingSeconds * 1000).toISOString()
+    : null;
   return {
     base_url: baseUrl,
     session_cached: true,
     cookie_source: session.cookieSource ?? "unknown",
-    cache_age_minutes: Math.max(0, Math.round((now() - session.savedAt) / 60000)),
+    cache_age_minutes: Math.max(0, Math.round((nowMs - session.savedAt) / 60000)),
     session_alive: touch.alive,
     session_time_remaining_seconds: touch.timeRemainingSeconds,
+    session_expires_at: sessionExpiresAt,
     keepalive_installed: keepalive.installed,
     keepalive_plist_path: keepalive.plist_path,
     mobile_service: session.mobileServiceEnabled ?? null,
     renewal: session.mobileToken?.privatetoken ? "mobile_token" : "sign_in",
+    renewal_token_present: Boolean(session.mobileToken?.privatetoken),
+    renewal_token_recorded_at: recordedAt === null ? null : new Date(recordedAt).toISOString(),
+    renewal_token_age_seconds: recordedAt === null ? null : Math.max(0, Math.floor((nowMs - recordedAt) / 1000)),
+    renewal_token_expiry: session.mobileToken?.privatetoken ? "unknown" : null,
+    renewal_rotates_token: false,
+    renewal_extends_token: false,
   };
 }
 

@@ -15,9 +15,12 @@ export async function readSecretLine(
   input: NodeJS.ReadStream,
   output: NodeJS.WritableStream,
   prompt: string,
+  options: { trim?: boolean } = {},
 ): Promise<string | null> {
+  const clean = (value: string) => options.trim === false ? value : value.trim();
   if (!input.isTTY) {
-    return (await readAll(input)).trim();
+    const raw = await readAll(input);
+    return options.trim === false ? raw.replace(/\r?\n$/u, "") : raw.trim();
   }
 
   // Raw mode first: a paste that lands before it is set would be echoed.
@@ -48,7 +51,7 @@ export async function readSecretLine(
             } else if (esc === PASTE_END) {
               // A completed paste is the whole value; submit it.
               esc = "";
-              return finish(content.trim());
+              return finish(clean(content));
             } else if (!PASTE_START.startsWith(esc) && !PASTE_END.startsWith(esc)) {
               // Some other escape sequence (arrow keys, etc.); drop it.
               esc = "";
@@ -66,7 +69,7 @@ export async function readSecretLine(
             continue;
           }
           if (code === 3 || code === 4) return finish(null); // Ctrl-C / Ctrl-D
-          if (code === 13 || code === 10) return finish(content.trim());
+          if (code === 13 || code === 10) return finish(clean(content));
           if (code === 8 || code === 127) content = content.slice(0, -1);
           else if (code >= 32) content += ch;
         }

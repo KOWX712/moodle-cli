@@ -366,15 +366,32 @@ export function formatForumCheckResults(forumCmid: number, rows: ForumCheckResul
 }
 
 export function formatAuthStatus(status: AuthStatus): string {
+  const timeout = status.session_time_remaining_seconds === null
+    ? ""
+    : `${formatDuration(status.session_time_remaining_seconds)}${status.session_expires_at ? ` (at ${formatTimestamp(new Date(status.session_expires_at).getTime() / 1000)})` : ""}`;
+  const token = status.renewal_token_present
+    ? [
+        "held",
+        status.renewal_token_age_seconds === null
+          ? "first stored time unknown"
+          : `first stored ${formatAge(status.renewal_token_age_seconds)} ago`,
+        "expiry unknown (Moodle does not expose token lifetime)",
+      ].join("; ")
+    : "none";
+  const tokenUse = status.renewal === "mobile_token"
+    ? "mints a new session cookie; token is reused unchanged (no rotation or extension)"
+    : "";
   return renderKeyValueTable([
     ["Site", status.base_url],
     ["Cached session", status.session_cached ? "yes" : "no"],
     ["Cache age", status.cache_age_minutes === null ? "" : `${status.cache_age_minutes} min`],
     ["Session alive", status.session_alive === null ? (status.session_cached ? "unknown" : "") : status.session_alive ? "yes" : "no"],
-    ["Server timeout in", formatDuration(status.session_time_remaining_seconds)],
+    ["Server timeout in", timeout],
     ["Keepalive agent", status.keepalive_installed ? `installed (${status.keepalive_plist_path})` : "not installed"],
     ["Mobile service", status.mobile_service === null ? "" : status.mobile_service ? "on" : "off"],
     ["Renewal", status.renewal === "mobile_token" ? "mobile token (no browser needed)" : "browser sign-in"],
+    ["Renewal token", token],
+    ["Renewal token use", tokenUse],
   ], { title: "Authentication" });
 }
 
@@ -405,6 +422,13 @@ function formatDuration(seconds: number | null): string {
     return `${minutes} min`;
   }
   return `${(minutes / 60).toFixed(1)} h`;
+}
+
+function formatAge(seconds: number): string {
+  if (seconds < 172800) {
+    return formatDuration(seconds);
+  }
+  return `${(seconds / 86400).toFixed(1)} days`;
 }
 
 function preview(value: string, maxLen = 100): string {
