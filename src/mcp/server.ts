@@ -118,6 +118,9 @@ export interface MoodleMcpServerOptions {
   instructions?: string[];
   /** Where a remote owner signs in to Moodle; auth errors point here instead of the CLI. */
   signInUrl?: string;
+  /** Authenticated Worker download base URL (e.g. https://host/file) surfaced on oversized binary metadata. */
+  fileDownloadBase?: string;
+  signFileDownloadUrl?: (ref: string) => Promise<{ url: string; expiresAt: string }>;
   /** Opt in to omitting duplicate structuredContent from tools/call responses when the caller reads text blocks only. */
   omitStructuredContent?: boolean;
 }
@@ -183,7 +186,12 @@ export function createMoodleMcpServer(
           });
         }
         if (request.method === "tools/call") {
-          return jsonRpcSuccess(id, await callTool(gateway, request.params, options.signInUrl, Boolean(options.omitStructuredContent)));
+          return jsonRpcSuccess(id, await callTool(gateway, request.params, {
+            signInUrl: options.signInUrl,
+            fileDownloadBase: options.fileDownloadBase,
+            signFileDownloadUrl: options.signFileDownloadUrl,
+            omitStructuredContent: Boolean(options.omitStructuredContent),
+          }));
         }
         return jsonRpcFailure(id, { code: -32601, message: `Method not found: ${request.method}` });
       } catch (error) {
@@ -233,9 +241,14 @@ export function createMoodleMcpServer(
 async function callTool(
   gateway: MoodleGateway,
   params: Record<string, unknown> | undefined,
-  signInUrl?: string,
-  omitStructuredContent = false,
+  options: {
+    signInUrl?: string;
+    fileDownloadBase?: string;
+    signFileDownloadUrl?: (ref: string) => Promise<{ url: string; expiresAt: string }>;
+    omitStructuredContent?: boolean;
+  } = {},
 ): Promise<Record<string, unknown>> {
+  const { signInUrl, fileDownloadBase, signFileDownloadUrl, omitStructuredContent = false } = options;
   const requested = typeof params?.name === "string" ? params.name : "";
   const name = Object.hasOwn(aliases, requested) ? aliases[requested]! : requested;
   if (!Object.hasOwn(intentContracts, name) && !["get_user", "list_activities", "list_forums"].includes(name)) throw new McpCallError("TOOL_NOT_FOUND", `Unknown Moodle tool: ${requested || "<missing>"}`);
@@ -260,30 +273,144 @@ async function callTool(
     let resultData: Record<string, unknown>;
     let payload: unknown;
     let fileText: string | undefined;
+    let fileBlob: string | undefined;
     let fileOmittedBlob = false;
     if (name === "file") {
-      const input = parsedArgs!;
-      payload = await gateway.getFile({ source: await service.fileSource(input.ref as string | number) });
-      const file = payload as MoodleFile;
-      const meta: Record<string, unknown> = { name: file.name, mime_type: file.mimeType, bytes: file.bytes, uri: file.uri };
-      if (!file.mimeType.startsWith("image/")) {
-        const decoded = tryDecodeInlineText(file);
-        if (decoded !== undefined) {
-          if (decoded.length > MAX_INLINE_TEXT_CHARS) {
-            fileText = decoded.slice(0, MAX_INLINE_TEXT_CHARS);
-            meta.truncated = true;
-            meta.returned_chars = MAX_INLINE_TEXT_CHARS;
-            meta.total_chars = decoded.length;
-          } else {
-            fileText = decoded;
-          }
-        } else if (file.bytes > MAX_INLINE_BINARY_BYTES) {
-          fileOmittedBlob = true;
-          meta.omitted_blob = true;
-          meta.hint = "Binary file exceeds 256 KiB inline MCP limit; download locally with `moodle dl` or open the authenticated URI.";
+      const input = parsedArgs! as { ref: string | number; offset?: number; max_bytes?: number };
+      const resolvedSource = await service.fileSource(input.ref);
+      const wantsSlice = input.offset !== undefined || input.max_bytes !== undefined;
+      const buildOmittedMeta = async (base: { name: string; mimeType: string; bytes?: number; uri: string }): Promise<Record<string, unknown>> => {
+        const meta: Record<string, unknown> = {
+          name: base.name,
+          mime_type: base.mimeType,
+          ...(base.bytes !== undefined ? { bytes: base.bytes } : {}),
+          uri: base.uri,
+          omitted_blob: true,
+        };
+        if (signFileDownloadUrl) {
+          const signed = await signFileDownloadUrl(String(resolvedSource));
+          meta.download_url = signed.url;
+          meta.download_url_expires_at = signed.expiresAt;
+          meta.hint = "File exceeds inline MCP limit; fetch download_url directly (short-lived signed link, no auth header needed), read <=1 MiB chunks via offset/max_bytes, or run `moodle dl` locally.";
+        } else if (fileDownloadBase) {
+          meta.download_url = `${fileDownloadBase}?ref=${encodeURIComponent(String(resolvedSource))}`;
+          meta.hint = "File exceeds inline MCP limit; fetch download_url with your MCP Bearer token, read <=1 MiB chunks via offset/max_bytes, or run `moodle dl` locally.";
+        } else {
+          meta.hint = "File exceeds inline MCP limit; read <=1 MiB chunks via offset/max_bytes, or download locally with `moodle dl`.";
         }
+        return meta;
+      };
+
+      if (wantsSlice && gateway.getFileRange) {
+        const start = input.offset ?? 0;
+        const length = Math.min(input.max_bytes ?? MAX_INLINE_BINARY_BYTES, MAX_MCP_CHUNK_BYTES);
+        const slice = await gateway.getFileRange({ source: resolvedSource, offset: start, maxBytes: length });
+        payload = {
+          name: slice.name,
+          mimeType: slice.mimeType,
+          ...(slice.charset ? { charset: slice.charset } : {}),
+          bytes: slice.bytes ?? slice.returnedBytes,
+          uri: slice.uri,
+          blob: slice.blob,
+        } satisfies MoodleFile;
+        fileBlob = slice.blob;
+        const meta: Record<string, unknown> = {
+          name: slice.name,
+          mime_type: slice.mimeType,
+          ...(slice.bytes !== undefined ? { bytes: slice.bytes } : {}),
+          uri: slice.uri,
+          offset: slice.offset,
+          returned_bytes: slice.returnedBytes,
+          ...(slice.hasMore ? { has_more: true } : {}),
+        };
+        resultData = intentContracts.file.output.parse({ file: meta });
+      } else if (!wantsSlice && gateway.openFileStream) {
+        const stream = await gateway.openFileStream({ source: resolvedSource });
+        const isImage = stream.mimeType.startsWith("image/");
+        const isText = !isImage && isTextLikeFile(stream.mimeType, stream.name, stream.charset);
+        const inlineByteLimit = isImage
+          ? MAX_INLINE_IMAGE_BYTES
+          : isText
+            ? MAX_INLINE_TEXT_BYTES
+            : MAX_INLINE_BINARY_BYTES;
+        if (stream.bytes !== undefined && stream.bytes > inlineByteLimit) {
+          await stream.cancel();
+          fileOmittedBlob = true;
+          const meta = await buildOmittedMeta(stream);
+          resultData = intentContracts.file.output.parse({ file: meta });
+        } else {
+          const read = await readStreamUpTo(stream.body, inlineByteLimit);
+          if (read.exceeded) {
+            fileOmittedBlob = true;
+            const meta = await buildOmittedMeta(stream);
+            resultData = intentContracts.file.output.parse({ file: meta });
+          } else {
+            const bytes = read.content;
+            const blob = encodeBase64Bytes(bytes);
+            const file: MoodleFile = {
+              name: stream.name,
+              mimeType: stream.mimeType,
+              ...(stream.charset ? { charset: stream.charset } : {}),
+              bytes: bytes.byteLength,
+              uri: stream.uri,
+              blob,
+            };
+            payload = file;
+            let meta: Record<string, unknown> = { name: file.name, mime_type: file.mimeType, bytes: file.bytes, uri: file.uri };
+            if (!isImage) {
+              const decoded = isText ? decodeUtf8StrictBytes(bytes) : undefined;
+              if (decoded !== undefined) {
+                if (decoded.length > MAX_INLINE_TEXT_CHARS) {
+                  fileText = decoded.slice(0, MAX_INLINE_TEXT_CHARS);
+                  meta.truncated = true;
+                  meta.returned_chars = MAX_INLINE_TEXT_CHARS;
+                  meta.total_chars = decoded.length;
+                } else {
+                  fileText = decoded;
+                }
+              } else if (file.bytes > MAX_INLINE_BINARY_BYTES) {
+                fileOmittedBlob = true;
+                meta = await buildOmittedMeta(file);
+              }
+            }
+            resultData = intentContracts.file.output.parse({ file: meta });
+          }
+        }
+      } else {
+        payload = await gateway.getFile({ source: resolvedSource });
+        const file = payload as MoodleFile;
+        let meta: Record<string, unknown> = { name: file.name, mime_type: file.mimeType, bytes: file.bytes, uri: file.uri };
+        if (wantsSlice) {
+          const start = input.offset ?? 0;
+          const length = Math.min(input.max_bytes ?? MAX_INLINE_BINARY_BYTES, MAX_MCP_CHUNK_BYTES);
+          const sliced = sliceBase64Bytes(file.blob, file.bytes, start, length);
+          fileBlob = sliced.blob;
+          meta.offset = start;
+          meta.returned_bytes = sliced.returnedBytes;
+          if (start + sliced.returnedBytes < file.bytes) meta.has_more = true;
+        } else if (file.mimeType.startsWith("image/")) {
+          if (file.bytes > MAX_INLINE_IMAGE_BYTES) {
+            fileOmittedBlob = true;
+            meta = await buildOmittedMeta(file);
+          }
+        } else {
+          const decoded = file.bytes <= MAX_INLINE_TEXT_BYTES ? tryDecodeInlineText(file) : undefined;
+          if (decoded !== undefined) {
+            if (decoded.length > MAX_INLINE_TEXT_CHARS) {
+              fileText = decoded.slice(0, MAX_INLINE_TEXT_CHARS);
+              meta.truncated = true;
+              meta.returned_chars = MAX_INLINE_TEXT_CHARS;
+              meta.total_chars = decoded.length;
+            } else {
+              fileText = decoded;
+            }
+          } else if (file.bytes > MAX_INLINE_BINARY_BYTES) {
+            fileOmittedBlob = true;
+            meta = await buildOmittedMeta(file);
+          }
+        }
+        resultData = intentContracts.file.output.parse({ file: meta });
       }
-      resultData = intentContracts.file.output.parse({ file: meta });
     } else if (name === "get_user") {
       getLegacySchemas().getUser.parse(args);
       const u = await gateway.getUser();
@@ -304,7 +431,7 @@ async function callTool(
       resultData = await service.run(name as ToolName, toolArgs, { parsed: true });
     }
     return {
-      content: toolContent(name === "file" ? "get_file" : name, payload, resultData, fileText, fileOmittedBlob),
+      content: toolContent(name === "file" ? "get_file" : name, payload, resultData, fileText, fileOmittedBlob, fileBlob),
       ...(omitStructuredContent ? {} : { structuredContent: resultData }),
       resultType: "complete",
       _meta: RESULT_META,
@@ -335,6 +462,9 @@ async function callTool(
 
 const DEFAULT_MCP_ITEM_MAX_CHARS = 24_000;
 const MAX_INLINE_BINARY_BYTES = 256 * 1024;
+const MAX_INLINE_TEXT_BYTES = 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_MCP_CHUNK_BYTES = 1024 * 1024;
 const MAX_INLINE_TEXT_CHARS = 64_000;
 const TEXT_MIME_TYPES = new Set([
   "application/json",
@@ -354,43 +484,112 @@ const TEXT_EXTENSIONS = /\.(?:txt|md|markdown|csv|tsv|json|ya?ml|xml|html?|css|m
 
 const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
-function tryDecodeInlineText(file: MoodleFile): string | undefined {
-  const mime = file.mimeType.split(";", 1)[0]!.trim().toLowerCase();
+function isTextLikeFile(mimeType: string, name: string, explicitCharset?: string): boolean {
+  const mime = mimeType.split(";", 1)[0]!.trim().toLowerCase();
   const textLike = mime.startsWith("text/")
     || TEXT_MIME_TYPES.has(mime)
     || mime.endsWith("+json")
     || mime.endsWith("+xml")
-    || (mime === "application/octet-stream" && TEXT_EXTENSIONS.test(file.name));
-  if (!textLike) return undefined;
-  const charset = file.charset?.toLowerCase()
-    ?? /;\s*charset\s*=\s*"?([^";\s]+)"?/iu.exec(file.mimeType)?.[1]?.toLowerCase();
-  if (charset && charset !== "utf-8" && charset !== "utf8" && charset !== "us-ascii" && charset !== "ascii") {
+    || (mime === "application/octet-stream" && TEXT_EXTENSIONS.test(name));
+  if (!textLike) return false;
+  const charset = explicitCharset?.toLowerCase()
+    ?? /;\s*charset\s*=\s*"?([^";\s]+)"?/iu.exec(mimeType)?.[1]?.toLowerCase();
+  return !(charset && charset !== "utf-8" && charset !== "utf8" && charset !== "us-ascii" && charset !== "ascii");
+}
+
+function decodeUtf8StrictBytes(bytes: Uint8Array): string | undefined {
+  try {
+    const decoded = STRICT_UTF8_DECODER.decode(bytes);
+    // Guard against non-UTF-8 text (e.g. Latin-1 CSVs) or binary files served with a text MIME/extension.
+    return decoded.includes("\u0000") ? undefined : decoded;
+  } catch {
     return undefined;
   }
-  const decoded = decodeBase64Utf8Strict(file.blob);
-  // Guard against non-UTF-8 text (e.g. Latin-1 CSVs) or binary files served with a text MIME/extension.
-  return decoded === undefined || decoded.includes("\u0000") ? undefined : decoded;
+}
+
+async function readStreamUpTo(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+): Promise<{ exceeded: true } | { exceeded: false; content: Uint8Array }> {
+  if (!body) return { exceeded: false, content: new Uint8Array() };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let reachedEof = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        reachedEof = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        return { exceeded: true };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (!reachedEof) {
+      await reader.cancel().catch(() => undefined);
+    }
+  }
+  const content = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    content.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { exceeded: false, content };
+}
+
+function tryDecodeInlineText(file: MoodleFile): string | undefined {
+  if (!isTextLikeFile(file.mimeType, file.name, file.charset)) return undefined;
+  return decodeUtf8StrictBytes(decodeBase64Bytes(file.blob));
 }
 
 type NodeBufferDecodeCtor = {
   from(input: string, encoding: "base64"): Uint8Array;
+  from(buffer: ArrayBufferLike, byteOffset: number, length: number): { toString(encoding: "base64"): string };
 };
 
-function decodeBase64Utf8Strict(blob: string): string | undefined {
-  try {
-    const NodeBuffer = (globalThis as { Buffer?: NodeBufferDecodeCtor }).Buffer;
-    let bytes: Uint8Array;
-    if (NodeBuffer) {
-      bytes = NodeBuffer.from(blob, "base64");
-    } else {
-      const binary = atob(blob);
-      bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    }
-    return STRICT_UTF8_DECODER.decode(bytes);
-  } catch {
-    return undefined;
+function decodeBase64Bytes(blob: string): Uint8Array {
+  const NodeBuffer = (globalThis as { Buffer?: NodeBufferDecodeCtor }).Buffer;
+  if (NodeBuffer) {
+    return NodeBuffer.from(blob, "base64");
   }
+  const binary = atob(blob);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function encodeBase64Bytes(content: Uint8Array): string {
+  const NodeBuffer = (globalThis as { Buffer?: NodeBufferDecodeCtor }).Buffer;
+  if (NodeBuffer) {
+    return NodeBuffer.from(content.buffer, content.byteOffset, content.byteLength).toString("base64");
+  }
+  let binary = "";
+  for (let offset = 0; offset < content.byteLength; offset += 32_768) {
+    binary += String.fromCharCode(...content.subarray(offset, offset + 32_768));
+  }
+  return btoa(binary);
+}
+
+function sliceBase64Bytes(blob: string, totalBytes: number, offset: number, maxBytes: number): { blob: string; returnedBytes: number } {
+  if (offset === 0 && maxBytes >= totalBytes) {
+    return { blob, returnedBytes: totalBytes };
+  }
+  if (offset >= totalBytes) {
+    return { blob: "", returnedBytes: 0 };
+  }
+  const bytes = decodeBase64Bytes(blob);
+  if (offset >= bytes.byteLength) {
+    return { blob: "", returnedBytes: 0 };
+  }
+  const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + maxBytes));
+  return { blob: encodeBase64Bytes(slice), returnedBytes: slice.byteLength };
 }
 
 function toolContent(
@@ -399,11 +598,12 @@ function toolContent(
   resultData: unknown,
   fileText?: string,
   fileOmittedBlob = false,
+  fileBlob?: string,
 ): Array<Record<string, unknown>> {
   const text = { type: "text", text: JSON.stringify(resultData) };
   if (name !== "get_file" || !isMoodleFile(payload)) return [text];
-  // Hosted clients render images natively as vision content.
-  if (payload.mimeType.startsWith("image/")) {
+  // Hosted clients render images natively as vision content unless the caller requested a raw byte slice.
+  if (fileBlob === undefined && !fileOmittedBlob && payload.mimeType.startsWith("image/")) {
     return [text, { type: "image", data: payload.blob, mimeType: payload.mimeType }];
   }
   if (fileText !== undefined) {
@@ -427,7 +627,7 @@ function toolContent(
       resource: {
         uri: payload.uri,
         mimeType: payload.mimeType,
-        blob: payload.blob,
+        blob: fileBlob ?? payload.blob,
       },
     },
   ];

@@ -1,4 +1,4 @@
-import type { MoodleFile, MoodleGateway } from "../mcp/gateway.js";
+import { MAX_MCP_FILE_BYTES, type MoodleFile, type MoodleGateway } from "../mcp/gateway.js";
 
 const DEFAULT_MAX_ENTRIES = 128;
 const MAX_MEMORY_FILES = 4;
@@ -256,6 +256,102 @@ export function createCachedGateway(
     return new Request(`https://moodle-file-cache.internal/v1/${digest}`, { method: "GET" });
   }
 
+  function storeFileInCaches(
+    sourceKey: string,
+    file: MoodleFile,
+    startGen: number,
+    startEpoch: number,
+    cacheReq: Request | undefined,
+  ): void {
+    if (generation !== startGen || readEpoch() !== startEpoch) return;
+    writeFileMemory(sourceKey, file);
+    if (!edgeCache || !cacheReq || file.bytes > MAX_EDGE_CACHE_FILE_BYTES) return;
+    // Cloudflare's caches.default refuses Cache-Control: private; the synthetic URL is
+    // keyed by a secret SHA-256 digest of origin + user + revision + epoch + generation + source.
+    const putUrl = cacheReq.url;
+    if (edgeWrittenKeys.size >= maxEntries) {
+      const oldest = edgeWrittenKeys.values().next().value;
+      if (oldest !== undefined) edgeWrittenKeys.delete(oldest);
+    }
+    edgeWrittenKeys.add(putUrl);
+    const tracked = pendingEdgePuts.get(putUrl) ?? new Set<Promise<unknown>>();
+    pendingEdgePuts.set(putUrl, tracked);
+    const putPromise = Promise.resolve(
+      edgeCache.put(
+        cacheReq,
+        new Response(JSON.stringify(file), {
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": `public, max-age=${EDGE_FILE_TTL_SECONDS}`,
+          },
+        }),
+      ),
+    )
+      .then(async () => {
+        // If invalidation happened while edgeCache.put was in flight, immediately delete
+        // the late-written entry so it cannot survive for a recreated gateway.
+        if ((generation !== startGen || readEpoch() !== startEpoch) && edgeCache.delete) {
+          await Promise.resolve(edgeCache.delete(putUrl)).catch(() => false);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        tracked.delete(putPromise);
+        if (tracked.size === 0) pendingEdgePuts.delete(putUrl);
+      });
+    tracked.add(putPromise);
+    if (options.waitUntil) {
+      options.waitUntil(putPromise);
+    } else {
+      void putPromise;
+    }
+  }
+
+  async function matchEdgeFile(
+    sourceKey: string,
+    startGen: number,
+    startEpoch: number,
+  ): Promise<{ cacheReq?: Request; hit?: MoodleFile }> {
+    if (!edgeCache) return {};
+    try {
+      const cacheReq = await edgeFileCacheRequest(sourceKey, startEpoch, startGen);
+      const hit = await edgeCache.match(cacheReq);
+      if (hit && generation === startGen && readEpoch() === startEpoch) {
+        const parsed = await hit.json() as MoodleFile;
+        if (parsed && typeof parsed.blob === "string" && typeof parsed.name === "string") {
+          if (generation === startGen && readEpoch() === startEpoch) writeFileMemory(sourceKey, parsed);
+          return { cacheReq, hit: parsed };
+        }
+      }
+      return { cacheReq };
+    } catch {
+      // Edge cache is best-effort; fall through to upstream fetch.
+      return {};
+    }
+  }
+
+  function streamFromCachedFile(file: MoodleFile) {
+    const raw = decodeBase64Bytes(file.blob);
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (raw.byteLength > 0) controller.enqueue(raw);
+        controller.close();
+      },
+    });
+    return {
+      name: file.name,
+      mimeType: file.mimeType,
+      ...(file.charset ? { charset: file.charset } : {}),
+      bytes: file.bytes,
+      uri: file.uri,
+      status: 200,
+      contentLength: raw.byteLength,
+      acceptRanges: "bytes",
+      body,
+      cancel: async () => {},
+    };
+  }
+
   async function loadFile(source: number | string): Promise<MoodleFile> {
     const sourceKey = String(source).trim();
     const mem = readFileMemory(sourceKey);
@@ -267,68 +363,11 @@ export function createCachedGateway(
     if (pending && pending.generation === startGen) return pending.promise;
 
     const promise = (async () => {
-      let cacheReq: Request | undefined;
-      if (edgeCache) {
-        try {
-          cacheReq = await edgeFileCacheRequest(sourceKey, startEpoch, startGen);
-          const hit = await edgeCache.match(cacheReq);
-          if (hit && generation === startGen && readEpoch() === startEpoch) {
-            const parsed = await hit.json() as MoodleFile;
-            if (parsed && typeof parsed.blob === "string" && typeof parsed.name === "string") {
-              if (generation === startGen && readEpoch() === startEpoch) writeFileMemory(sourceKey, parsed);
-              return parsed;
-            }
-          }
-        } catch {
-          // Edge cache is best-effort; fall through to upstream fetch.
-        }
-      }
+      const { cacheReq, hit } = await matchEdgeFile(sourceKey, startGen, startEpoch);
+      if (hit) return hit;
 
       const file = await inner.getFile({ source });
-      if (generation === startGen && readEpoch() === startEpoch) {
-        writeFileMemory(sourceKey, file);
-        if (edgeCache && cacheReq && file.bytes <= MAX_EDGE_CACHE_FILE_BYTES) {
-          // Cloudflare's caches.default refuses Cache-Control: private; the synthetic URL is
-          // keyed by a secret SHA-256 digest of origin + user + revision + epoch + generation + source.
-          const putUrl = cacheReq.url;
-          if (edgeWrittenKeys.size >= maxEntries) {
-            const oldest = edgeWrittenKeys.values().next().value;
-            if (oldest !== undefined) edgeWrittenKeys.delete(oldest);
-          }
-          edgeWrittenKeys.add(putUrl);
-          const tracked = pendingEdgePuts.get(putUrl) ?? new Set<Promise<unknown>>();
-          pendingEdgePuts.set(putUrl, tracked);
-          const putPromise = Promise.resolve(
-            edgeCache.put(
-              cacheReq,
-              new Response(JSON.stringify(file), {
-                headers: {
-                  "content-type": "application/json; charset=utf-8",
-                  "cache-control": `public, max-age=${EDGE_FILE_TTL_SECONDS}`,
-                },
-              }),
-            ),
-          )
-            .then(async () => {
-              // If invalidation happened while edgeCache.put was in flight, immediately delete
-              // the late-written entry so it cannot survive for a recreated gateway.
-              if ((generation !== startGen || readEpoch() !== startEpoch) && edgeCache.delete) {
-                await Promise.resolve(edgeCache.delete(putUrl)).catch(() => false);
-              }
-            })
-            .catch(() => undefined)
-            .finally(() => {
-              tracked.delete(putPromise);
-              if (tracked.size === 0) pendingEdgePuts.delete(putUrl);
-            });
-          tracked.add(putPromise);
-          if (options.waitUntil) {
-            options.waitUntil(putPromise);
-          } else {
-            void putPromise;
-          }
-        }
-      }
+      storeFileInCaches(sourceKey, file, startGen, startEpoch, cacheReq);
       return file;
     })().finally(() => {
       if (fileInflight.get(sourceKey)?.promise === promise) {
@@ -397,6 +436,99 @@ export function createCachedGateway(
     searchForums: (input) => cached(stableKey("forumSearch", input), TTL.forumSearch, () => inner.searchForums(input)),
     getThread: (input) => cached(stableKey("thread", input.discussionId), TTL.thread, () => inner.getThread(input)),
     getFile: ({ source }) => loadFile(source),
+    ...(inner.openFileStream
+      ? {
+          openFileStream: async ({ source, range }) => {
+            if (range) return inner.openFileStream!({ source, range });
+            const sourceKey = String(source).trim();
+            const mem = readFileMemory(sourceKey);
+            if (mem) return streamFromCachedFile(mem);
+
+            const startGen = generation;
+            const startEpoch = readEpoch();
+            const { cacheReq, hit } = await matchEdgeFile(sourceKey, startGen, startEpoch);
+            if (hit) return streamFromCachedFile(hit);
+
+            const stream = await inner.openFileStream!({ source });
+            if (
+              stream.status !== 200
+              || !stream.body
+              || (stream.bytes !== undefined && stream.bytes > MAX_EDGE_CACHE_FILE_BYTES)
+            ) {
+              return stream;
+            }
+            // Populate memory/edge caches opportunistically only when the full body fits within
+            // MAX_EDGE_CACHE_FILE_BYTES and reaches EOF without cancellation; large streams drop
+            // the temporary chunks immediately and pass straight through.
+            let chunks: Uint8Array[] | null = [];
+            let bufferedBytes = 0;
+            const observed = stream.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+              transform(chunk, controller) {
+                if (chunks) {
+                  bufferedBytes += chunk.byteLength;
+                  if (bufferedBytes > MAX_EDGE_CACHE_FILE_BYTES) {
+                    chunks = null;
+                  } else {
+                    chunks.push(chunk);
+                  }
+                }
+                controller.enqueue(chunk);
+              },
+              flush() {
+                if (!chunks) return;
+                const content = new Uint8Array(bufferedBytes);
+                let offset = 0;
+                for (const part of chunks) {
+                  content.set(part, offset);
+                  offset += part.byteLength;
+                }
+                chunks = null;
+                storeFileInCaches(sourceKey, {
+                  name: stream.name,
+                  mimeType: stream.mimeType,
+                  ...(stream.charset ? { charset: stream.charset } : {}),
+                  bytes: content.byteLength,
+                  uri: stream.uri,
+                  blob: encodeBase64Bytes(content),
+                }, startGen, startEpoch, cacheReq);
+              },
+            }));
+            return {
+              ...stream,
+              body: observed,
+              cancel: () => {
+                chunks = null;
+                return observed.cancel().catch(() => undefined);
+              },
+            };
+          },
+        }
+      : {}),
+    ...(inner.getFileRange
+      ? {
+          getFileRange: async ({ source, offset, maxBytes }) => {
+            const mem = readFileMemory(String(source).trim());
+            if (mem) {
+              const start = Math.max(0, Math.trunc(offset));
+              const limit = Math.min(Math.max(1, Math.trunc(maxBytes)), MAX_MCP_FILE_BYTES);
+              const raw = decodeBase64Bytes(mem.blob);
+              const slice = start >= raw.byteLength ? new Uint8Array() : raw.subarray(start, Math.min(raw.byteLength, start + limit));
+              return {
+                name: mem.name,
+                mimeType: mem.mimeType,
+                ...(mem.charset ? { charset: mem.charset } : {}),
+                bytes: mem.bytes,
+                uri: mem.uri,
+                offset: start,
+                returnedBytes: slice.byteLength,
+                hasMore: start + slice.byteLength < mem.bytes,
+                blob: encodeBase64Bytes(slice),
+              };
+            }
+            return inner.getFileRange!({ source, offset, maxBytes });
+          },
+        }
+      : {}),
     ...(inner.listThreads
       ? {
           listThreads: (forumId: number) =>
@@ -425,4 +557,32 @@ export function createCachedGateway(
         }
       : {}),
   };
+}
+
+type NodeBufferCtor = {
+  from(input: string, encoding: "base64"): Uint8Array;
+  from(buffer: ArrayBufferLike, byteOffset: number, length: number): { toString(encoding: "base64"): string };
+};
+
+function decodeBase64Bytes(blob: string): Uint8Array {
+  const NodeBuffer = (globalThis as { Buffer?: NodeBufferCtor }).Buffer;
+  if (NodeBuffer) {
+    return NodeBuffer.from(blob, "base64");
+  }
+  const binary = atob(blob);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function encodeBase64Bytes(content: Uint8Array): string {
+  const NodeBuffer = (globalThis as { Buffer?: NodeBufferCtor }).Buffer;
+  if (NodeBuffer) {
+    return NodeBuffer.from(content.buffer, content.byteOffset, content.byteLength).toString("base64");
+  }
+  let binary = "";
+  for (let offset = 0; offset < content.byteLength; offset += 32_768) {
+    binary += String.fromCharCode(...content.subarray(offset, offset + 32_768));
+  }
+  return btoa(binary);
 }

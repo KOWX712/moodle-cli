@@ -73,13 +73,36 @@ function watchBody(response: Response, arm: () => void, done: () => void): Respo
     return response;
   }
   arm();
-  const body = response.body.pipeThrough(new TransformStream({
-    transform(chunk, controller) {
-      arm();
-      controller.enqueue(chunk);
+  const source = response.body;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  // highWaterMark: 0 keeps the stream lazy so header-only probes that cancel the body
+  // never eagerly pull upstream chunks, and cancel() clears the idle timer immediately.
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      reader ??= source.getReader();
+      try {
+        const { done: finished, value } = await reader.read();
+        if (finished) {
+          done();
+          controller.close();
+          return;
+        }
+        arm();
+        controller.enqueue(value);
+      } catch (error) {
+        done();
+        throw error;
+      }
     },
-    flush: done,
-  }));
+    async cancel(reason) {
+      done();
+      if (reader) {
+        await reader.cancel(reason).catch(() => undefined);
+      } else {
+        await source.cancel(reason).catch(() => undefined);
+      }
+    },
+  }, { highWaterMark: 0 });
   const watched = new Response(body, response);
   // A constructed Response has no URL, and callers name files and report sources from it.
   Object.defineProperty(watched, "url", { value: response.url });

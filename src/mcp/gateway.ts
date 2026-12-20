@@ -74,12 +74,50 @@ export interface FileInput {
   source: number | string;
 }
 
+export interface FileStreamInput extends FileInput {
+  /** Optional HTTP Range header (e.g. "bytes=0-1048575") forwarded to Moodle. */
+  range?: string;
+}
+
+export interface FileRangeInput extends FileInput {
+  offset: number;
+  maxBytes: number;
+}
+
 export interface MoodleFile {
   name: string;
   mimeType: string;
   charset?: string;
   bytes: number;
   uri: string;
+  blob: string;
+}
+
+export interface MoodleFileStream {
+  name: string;
+  mimeType: string;
+  charset?: string;
+  /** Total file size in bytes when Moodle advertised Content-Length or Content-Range. */
+  bytes?: number;
+  uri: string;
+  status: number;
+  contentLength?: number;
+  contentRange?: string;
+  acceptRanges?: string;
+  body: ReadableStream<Uint8Array> | null;
+  cancel(): Promise<void>;
+}
+
+export interface MoodleFileSlice {
+  name: string;
+  mimeType: string;
+  charset?: string;
+  /** Total file size in bytes when known from Content-Range, Content-Length, or EOF. */
+  bytes?: number;
+  uri: string;
+  offset: number;
+  returnedBytes: number;
+  hasMore: boolean;
   blob: string;
 }
 
@@ -102,6 +140,8 @@ export interface MoodleGateway {
   searchForums(input: ForumSearchInput): Promise<ForumSearchHit[]>;
   getThread(input: ThreadInput): Promise<ForumDiscussion>;
   getFile(input: FileInput): Promise<MoodleFile>;
+  openFileStream?(input: FileStreamInput): Promise<MoodleFileStream>;
+  getFileRange?(input: FileRangeInput): Promise<MoodleFileSlice>;
   listThreads?(forumId: number): Promise<ForumDiscussionRef[]>;
   listNewsForums?(courseId?: number): Promise<ForumActivityRef[]>;
   /** Present only where the client can read local files; the remote Worker never offers it. */
@@ -139,7 +179,7 @@ export interface MoodleClientPort {
   getForumDiscussionRefs?(forumId: number): Promise<ForumDiscussionRef[]>;
   getNewsForums?(courseId?: number): Promise<ForumActivityRef[]>;
   submitAssignmentFiles?(input: SubmitLocalFilesRequest): Promise<SubmissionReceipt>;
-  requestAbsolute(url: string, init?: RequestInit): Promise<Response>;
+  requestAbsolute(url: string, init?: RequestInit, options?: { allowErrorStatus?: boolean }): Promise<Response>;
 }
 
 // Messages are this package's own wording with numeric ids only, never upstream text,
@@ -201,47 +241,84 @@ export function createMoodleGateway(client: MoodleClientPort, hooks: GatewayHook
     // Thread and news results never show groups, so the group page load is skipped.
     getThread: ({ discussionId }) => client.getForumDiscussion(discussionId, { group: false }),
     async getFile({ source }) {
-      let target = await resolveFileTarget(client, source);
-      let response = await client.requestAbsolute(target.url);
-      if (isHtml(response)) {
-        const html = await response.text();
-        if (looksLikeLoginPage(html)) throw fileAuthenticationRequired();
-        const links = resourceLinks(html, target.url);
-        if (links.length !== 1) {
-          const code = links.length ? "MOODLE_FILE_SOURCE_AMBIGUOUS" : "MOODLE_FILE_NOT_FOUND";
-          throw new MoodleGatewayError(code, "The Moodle resource did not resolve to exactly one file.");
-        }
-        const resolved = await resolveFileTarget(client, links[0].url);
-        target = { ...resolved, name: target.name || links[0].name || resolved.name };
-        response = await client.requestAbsolute(target.url);
-        if (isHtml(response)) {
-          if (looksLikeLoginPage(await response.text())) throw fileAuthenticationRequired();
-          throw new MoodleGatewayError("MOODLE_FILE_NOT_FOUND", "Moodle did not return a downloadable file.");
-        }
-      }
-
-      const contentLength = Number(response.headers.get("content-length"));
-      if (Number.isFinite(contentLength) && contentLength > MAX_MCP_FILE_BYTES) {
+      const opened = await openResolvedFile(client, source);
+      if (opened.bytes !== undefined && opened.bytes > MAX_MCP_FILE_BYTES) {
+        await opened.response.body?.cancel().catch(() => undefined);
         throw fileTooLarge();
       }
-      const content = await readBoundedBody(response, MAX_MCP_FILE_BYTES);
-      const name = safeFilename(contentDispositionFilename(response.headers.get("content-disposition")))
-        ?? safeFilename(target.name)
-        ?? safeFilename(urlFilename(response.url || target.url));
-      if (!name) {
-        throw new MoodleGatewayError("MOODLE_FILE_NAME_MISSING", "Moodle did not provide a safe filename.");
-      }
-
-      const charset = contentCharset(response);
+      const content = await readBoundedBody(opened.response, MAX_MCP_FILE_BYTES);
       return {
-        name,
-        mimeType: contentType(response),
-        ...(charset ? { charset } : {}),
+        name: opened.name,
+        mimeType: opened.mimeType,
+        ...(opened.charset ? { charset: opened.charset } : {}),
         bytes: content.byteLength,
         // The Moodle-origin URL, never the post-redirect CDN one: stripping query parameters from
         // a signed CDN link leaves an address that can only ever answer MissingKey.
-        uri: publicFileUrl(target.url),
+        uri: opened.uri,
         blob: encodeBase64(content),
+      };
+    },
+    async openFileStream({ source, range }) {
+      const opened = await openResolvedFile(client, source, range);
+      return {
+        name: opened.name,
+        mimeType: opened.mimeType,
+        ...(opened.charset ? { charset: opened.charset } : {}),
+        ...(opened.bytes !== undefined ? { bytes: opened.bytes } : {}),
+        uri: opened.uri,
+        status: opened.status,
+        ...(opened.contentLength !== undefined ? { contentLength: opened.contentLength } : {}),
+        ...(opened.contentRange ? { contentRange: opened.contentRange } : {}),
+        ...(opened.acceptRanges ? { acceptRanges: opened.acceptRanges } : {}),
+        body: opened.response.body,
+        cancel: () => opened.response.body?.cancel().catch(() => undefined) ?? Promise.resolve(),
+      };
+    },
+    async getFileRange({ source, offset, maxBytes }) {
+      const start = Math.max(0, Math.trunc(offset));
+      const limit = Math.min(Math.max(1, Math.trunc(maxBytes)), MAX_MCP_FILE_BYTES);
+      const opened = await openResolvedFile(client, source, `bytes=${start}-${start + limit - 1}`);
+      if (opened.status === 416) {
+        await opened.response.body?.cancel().catch(() => undefined);
+        return {
+          name: opened.name,
+          mimeType: opened.mimeType,
+          ...(opened.charset ? { charset: opened.charset } : {}),
+          ...(opened.bytes !== undefined ? { bytes: opened.bytes } : {}),
+          uri: opened.uri,
+          offset: start,
+          returnedBytes: 0,
+          hasMore: false,
+          blob: "",
+        };
+      }
+      let skip = 0;
+      if (opened.status === 206) {
+        if (opened.rangeStart !== undefined && opened.rangeStart > start) {
+          await opened.response.body?.cancel().catch(() => undefined);
+          throw new MoodleGatewayError("MOODLE_UPSTREAM_ERROR", "Moodle returned an unexpected byte range for the requested file.");
+        }
+        skip = opened.rangeStart !== undefined ? start - opened.rangeStart : 0;
+      } else {
+        skip = start;
+      }
+      const sliced = await readStreamSlice(opened.response.body, skip, limit, opened.bytes !== undefined);
+      const totalBytes = opened.bytes ?? (opened.status === 200 && sliced.reachedEof ? sliced.skipped + sliced.content.byteLength : undefined);
+      const hasMore = totalBytes !== undefined
+        ? start + sliced.content.byteLength < totalBytes
+        : opened.status === 206
+          ? sliced.hasMoreFromStream || sliced.content.byteLength === limit
+          : sliced.hasMoreFromStream;
+      return {
+        name: opened.name,
+        mimeType: opened.mimeType,
+        ...(opened.charset ? { charset: opened.charset } : {}),
+        ...(totalBytes !== undefined ? { bytes: totalBytes } : {}),
+        uri: opened.uri,
+        offset: start,
+        returnedBytes: sliced.content.byteLength,
+        hasMore,
+        blob: encodeBase64(sliced.content),
       };
     },
   };
@@ -328,6 +405,187 @@ function resourceLinks(html: string, baseUrl: string): Array<{ name: string; url
   return result;
 }
 
+interface OpenedResolvedFile {
+  name: string;
+  mimeType: string;
+  charset?: string;
+  bytes?: number;
+  uri: string;
+  status: number;
+  contentLength?: number;
+  contentRange?: string;
+  acceptRanges?: string;
+  rangeStart?: number;
+  response: Response;
+}
+
+function requestFile(
+  client: MoodleClientPort,
+  url: string,
+  init: RequestInit | undefined,
+  allowErrorStatus: boolean,
+): Promise<Response> {
+  if (allowErrorStatus) return client.requestAbsolute(url, init, { allowErrorStatus: true });
+  return init ? client.requestAbsolute(url, init) : client.requestAbsolute(url);
+}
+
+async function openResolvedFile(
+  client: MoodleClientPort,
+  source: number | string,
+  range?: string,
+): Promise<OpenedResolvedFile> {
+  let target = await resolveFileTarget(client, source);
+  const init: RequestInit | undefined = range ? { headers: { range } } : undefined;
+  let response = await requestFile(client, target.url, init, Boolean(range));
+  if (isHtml(response)) {
+    if (response.status === 206) {
+      await response.body?.cancel().catch(() => undefined);
+      response = await requestFile(client, target.url, undefined, false);
+    }
+    const html = await response.text();
+    if (looksLikeLoginPage(html)) throw fileAuthenticationRequired();
+    if (range && !response.ok) {
+      if (response.status === 404) throw new MoodleGatewayError("MOODLE_FILE_NOT_FOUND", "The requested Moodle file was not found.");
+      if (response.status === 401 || response.status === 403) throw fileAuthenticationRequired();
+      throw new MoodleGatewayError("MOODLE_UPSTREAM_ERROR", `Moodle returned HTTP ${response.status} for the requested file.`);
+    }
+    const links = resourceLinks(html, target.url);
+    if (links.length !== 1) {
+      const code = links.length ? "MOODLE_FILE_SOURCE_AMBIGUOUS" : "MOODLE_FILE_NOT_FOUND";
+      throw new MoodleGatewayError(code, "The Moodle resource did not resolve to exactly one file.");
+    }
+    const resolved = await resolveFileTarget(client, links[0].url);
+    target = { ...resolved, name: target.name || links[0].name || resolved.name };
+    response = await requestFile(client, target.url, init, Boolean(range));
+    if (isHtml(response)) {
+      if (looksLikeLoginPage(await response.text())) throw fileAuthenticationRequired();
+      throw new MoodleGatewayError("MOODLE_FILE_NOT_FOUND", "Moodle did not return a downloadable file.");
+    }
+  }
+
+  if (!response.ok && response.status !== 416) {
+    await response.body?.cancel().catch(() => undefined);
+    if (response.status === 404) throw new MoodleGatewayError("MOODLE_FILE_NOT_FOUND", "The requested Moodle file was not found.");
+    if (response.status === 401) throw fileAuthenticationRequired();
+    throw new MoodleGatewayError("MOODLE_UPSTREAM_ERROR", `Moodle returned HTTP ${response.status} for the requested file.`);
+  }
+
+  const name = safeFilename(contentDispositionFilename(response.headers.get("content-disposition")))
+    ?? safeFilename(target.name)
+    ?? safeFilename(urlFilename(response.url || target.url));
+  if (!name) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new MoodleGatewayError("MOODLE_FILE_NAME_MISSING", "Moodle did not provide a safe filename.");
+  }
+
+  const contentLength = parseHeaderBytes(response.headers.get("content-length"));
+  const contentRange = response.headers.get("content-range")?.trim() || undefined;
+  const acceptRanges = response.headers.get("accept-ranges")?.trim() || undefined;
+  const parsedRange = parseContentRange(contentRange);
+  const bytes = parsedRange?.total ?? (response.status === 200 ? contentLength : undefined);
+  return {
+    name,
+    mimeType: contentType(response),
+    charset: contentCharset(response),
+    bytes,
+    uri: publicFileUrl(target.url),
+    status: response.status,
+    contentLength,
+    contentRange,
+    acceptRanges,
+    rangeStart: parsedRange?.start,
+    response,
+  };
+}
+
+function parseHeaderBytes(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+$/u.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function parseContentRange(header: string | undefined): { start?: number; end?: number; total?: number } | undefined {
+  if (!header) return undefined;
+  const partial = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/iu.exec(header);
+  if (partial) {
+    const start = Number(partial[1]);
+    const end = Number(partial[2]);
+    const total = partial[3] === "*" ? undefined : Number(partial[3]);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return undefined;
+    return { start, end, ...(total !== undefined && Number.isSafeInteger(total) ? { total } : {}) };
+  }
+  const unsatisfied = /^bytes\s+\*\/(\d+)$/iu.exec(header);
+  if (unsatisfied) {
+    const total = Number(unsatisfied[1]);
+    return Number.isSafeInteger(total) ? { total } : undefined;
+  }
+  return undefined;
+}
+
+async function readStreamSlice(
+  body: ReadableStream<Uint8Array> | null,
+  skipBytes: number,
+  maxBytes: number,
+  totalKnown: boolean,
+): Promise<{ content: Uint8Array; skipped: number; hasMoreFromStream: boolean; reachedEof: boolean }> {
+  if (!body) return { content: new Uint8Array(), skipped: 0, hasMoreFromStream: false, reachedEof: true };
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let skipped = 0;
+  let collected = 0;
+  let hasMoreFromStream = false;
+  let reachedEof = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        reachedEof = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      let chunk = value;
+      if (skipped < skipBytes) {
+        const remainingSkip = skipBytes - skipped;
+        if (chunk.byteLength <= remainingSkip) {
+          skipped += chunk.byteLength;
+          continue;
+        }
+        chunk = chunk.subarray(remainingSkip);
+        skipped = skipBytes;
+      }
+      if (collected >= maxBytes) {
+        hasMoreFromStream = true;
+        break;
+      }
+      const need = maxBytes - collected;
+      if (chunk.byteLength > need) {
+        chunks.push(chunk.subarray(0, need));
+        collected += need;
+        hasMoreFromStream = true;
+        break;
+      }
+      chunks.push(chunk);
+      collected += chunk.byteLength;
+      if (collected >= maxBytes && totalKnown) {
+        break;
+      }
+    }
+  } finally {
+    if (!reachedEof) {
+      await reader.cancel().catch(() => undefined);
+    }
+  }
+  const content = new Uint8Array(collected);
+  let pos = 0;
+  for (const chunk of chunks) {
+    content.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return { content, skipped, hasMoreFromStream, reachedEof };
+}
+
 async function readBoundedBody(response: Response, maxBytes: number): Promise<Uint8Array> {
   if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
@@ -362,7 +620,8 @@ function invalidFileSource(): MoodleGatewayError {
 function fileTooLarge(): MoodleGatewayError {
   return new MoodleGatewayError(
     "MOODLE_FILE_TOO_LARGE",
-    `Moodle files returned through MCP cannot exceed ${MAX_MCP_FILE_BYTES / 1024 / 1024} MiB.`,
+    `Moodle files returned inline through MCP cannot exceed ${MAX_MCP_FILE_BYTES / 1024 / 1024} MiB.`,
+    "Use the signed download_url from file, read chunks with offset/max_bytes, or run `moodle dl` locally.",
   );
 }
 

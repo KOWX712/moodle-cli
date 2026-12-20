@@ -137,6 +137,120 @@ describe("token efficiency regressions", () => {
     });
     expect(JSON.stringify(bigPdfRes).length).toBeLessThan(1200);
 
+    // Oversized inline requests (max_bytes > 1 MiB) are rejected so MCP never buffers huge blobs.
+    const tooBigChunk = await bigPdfServer.handle(
+      { jsonrpc: "2.0", id: 31, method: "tools/call", params: { name: "file", arguments: { ref: 200, offset: 0, max_bytes: 2 * 1024 * 1024 } } },
+      { protocolVersion: LEGACY_PROTOCOL_VERSION },
+    );
+    expect(tooBigChunk).toMatchObject({ error: { code: -32602, data: { type: "INVALID_TOOL_ARGUMENTS" } } });
+
+    // Chunked offset/max_bytes slices a large binary cleanly across multiple MCP calls.
+    const patterned = Buffer.alloc(400 * 1024);
+    for (let i = 0; i < patterned.length; i += 1) patterned[i] = i & 0xff;
+    const chunkedServer = createMoodleMcpServer(
+      {
+        ...base,
+        getFile: async () => ({
+          name: "slides.pdf",
+          mimeType: "application/pdf",
+          bytes: patterned.length,
+          uri: "https://moodle.example.edu/pluginfile.php/1/slides.pdf",
+          blob: patterned.toString("base64"),
+        }),
+      },
+      { fileDownloadBase: "https://moodle-mcp.example.workers.dev/file" },
+    );
+    const metaOnly = await chunkedServer.handle(
+      { jsonrpc: "2.0", id: 32, method: "tools/call", params: { name: "file", arguments: { ref: 200 } } },
+      { protocolVersion: LEGACY_PROTOCOL_VERSION },
+    );
+    expect(parseMcpText(metaOnly)).toMatchObject({
+      file: {
+        omitted_blob: true,
+        download_url: "https://moodle-mcp.example.workers.dev/file?ref=200",
+      },
+    });
+    const part1 = await chunkedServer.handle(
+      { jsonrpc: "2.0", id: 33, method: "tools/call", params: { name: "file", arguments: { ref: 200, offset: 0, max_bytes: 256 * 1024 } } },
+      { protocolVersion: LEGACY_PROTOCOL_VERSION },
+    );
+    expect(parseMcpText(part1)).toMatchObject({ file: { offset: 0, returned_bytes: 256 * 1024, has_more: true } });
+    const part2 = await chunkedServer.handle(
+      { jsonrpc: "2.0", id: 34, method: "tools/call", params: { name: "file", arguments: { ref: 200, offset: 256 * 1024, max_bytes: 256 * 1024 } } },
+      { protocolVersion: LEGACY_PROTOCOL_VERSION },
+    );
+    expect(parseMcpText(part2)).toMatchObject({ file: { offset: 256 * 1024, returned_bytes: 144 * 1024 } });
+    expect((parseMcpText(part2).file as Record<string, unknown>).has_more).toBeUndefined();
+    const b1 = Buffer.from((part1 as { result: { content: Array<{ resource?: { blob?: string } }> } }).result.content[1]!.resource!.blob!, "base64");
+    const b2 = Buffer.from((part2 as { result: { content: Array<{ resource?: { blob?: string } }> } }).result.content[1]!.resource!.blob!, "base64");
+    expect(Buffer.concat([b1, b2]).equals(patterned)).toBe(true);
+
+    // >16 MiB binary probes headers via openFileStream, cancels body immediately, returns signed download_url,
+    // and slices chunks via getFileRange without ever invoking whole-file getFile().
+    const hugeTotal = 50 * 1024 * 1024;
+    let streamCancelled = false;
+    let wholeGetFileCalled = false;
+    const streamingServer = createMoodleMcpServer(
+      {
+        ...base,
+        getFile: async () => {
+          wholeGetFileCalled = true;
+          throw new Error("getFile should not be called for >16 MiB metadata or ranged reads");
+        },
+        openFileStream: async () => ({
+          name: "reference-book.pdf",
+          mimeType: "application/pdf",
+          bytes: hugeTotal,
+          uri: "https://moodle.example.edu/pluginfile.php/1/reference-book.pdf",
+          status: 200,
+          contentLength: hugeTotal,
+          acceptRanges: "bytes",
+          body: new ReadableStream({ start() {} }),
+          cancel: async () => { streamCancelled = true; },
+        }),
+        getFileRange: async ({ offset, maxBytes }) => ({
+          name: "reference-book.pdf",
+          mimeType: "application/pdf",
+          bytes: hugeTotal,
+          uri: "https://moodle.example.edu/pluginfile.php/1/reference-book.pdf",
+          offset,
+          returnedBytes: maxBytes,
+          hasMore: offset + maxBytes < hugeTotal,
+          blob: Buffer.alloc(maxBytes, 0x41).toString("base64"),
+        }),
+      },
+      {
+        fileDownloadBase: "https://moodle-mcp.example.workers.dev/file",
+        signFileDownloadUrl: async (ref) => ({
+          url: `https://moodle-mcp.example.workers.dev/file?ref=${encodeURIComponent(ref)}&exp=1900000000&sig=signed`,
+          expiresAt: "2030-03-18T01:46:40.000Z",
+        }),
+      },
+    );
+    const hugeMeta = await streamingServer.handle(
+      { jsonrpc: "2.0", id: 35, method: "tools/call", params: { name: "file", arguments: { ref: 200 } } },
+      { protocolVersion: LEGACY_PROTOCOL_VERSION },
+    );
+    expect(streamCancelled).toBe(true);
+    expect(wholeGetFileCalled).toBe(false);
+    expect(parseMcpText(hugeMeta)).toMatchObject({
+      file: {
+        name: "reference-book.pdf",
+        bytes: hugeTotal,
+        omitted_blob: true,
+        download_url: "https://moodle-mcp.example.workers.dev/file?ref=200&exp=1900000000&sig=signed",
+        download_url_expires_at: "2030-03-18T01:46:40.000Z",
+      },
+    });
+    const hugeChunk = await streamingServer.handle(
+      { jsonrpc: "2.0", id: 36, method: "tools/call", params: { name: "file", arguments: { ref: 200, offset: 20 * 1024 * 1024, max_bytes: 1024 } } },
+      { protocolVersion: LEGACY_PROTOCOL_VERSION },
+    );
+    expect(wholeGetFileCalled).toBe(false);
+    expect(parseMcpText(hugeChunk)).toMatchObject({
+      file: { bytes: hugeTotal, offset: 20 * 1024 * 1024, returned_bytes: 1024, has_more: true },
+    });
+
     // Non-UTF-8 Latin-1 CSV must never corrupt to U+FFFD replacement characters; small files return raw blob.
     const latin1Bytes = Buffer.from([0x43, 0x61, 0x66, 0xe9, 0x0a]); // "Café\n" in ISO-8859-1
     const latin1B64 = latin1Bytes.toString("base64");

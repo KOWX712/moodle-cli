@@ -1,8 +1,11 @@
+import { signFileDownloadUrl } from "./auth.js";
 import { createEncryptionKeyring, decryptValue, encryptValue, type EncryptionKeyring } from "./crypto.js";
 import { createSemaphore } from "../concurrency.js";
+import { createIntentService } from "../intents.js";
 import { createMoodleClientCore, MoodleClientCoreApiError } from "../moodle-client-core.js";
 import { createMoodleGateway, MoodleGatewayError, type MoodleGateway } from "../mcp/gateway.js";
 import { createMoodleMcpServer, type MoodleMcpServer } from "../mcp/server.js";
+import { ReferenceError } from "../resolve.js";
 import { createCachedGateway, type CachedMoodleGateway, type CloudflareCacheLike } from "./gateway-cache.js";
 import { fetchLatestVersion, isNewerVersion, updateHint, UPDATE_CHECK_TTL_MS, type LatestVersionRecord } from "../update-core.js";
 import { VERSION } from "../version.js";
@@ -177,6 +180,7 @@ export class SessionBroker {
   private async route(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/mcp" && request.method === "POST") return this.handleMcp(request);
+    if (url.pathname === "/file" && request.method === "GET") return this.handleFile(request, url);
     if (url.pathname === "/readyz" && request.method === "GET") return this.ready();
     if (url.pathname === "/session" && request.method === "PUT") return this.replaceSession(request);
     if (url.pathname === "/session/adopt" && request.method === "POST") return this.adoptSession(request);
@@ -195,7 +199,7 @@ export class SessionBroker {
       return problemResponse(400, "MCP_PROTOCOL_METADATA_INVALID", "Bad Request", "The internal MCP request is invalid.");
     }
 
-    const { signInUrl, ...context } = envelope.context;
+    const { signInUrl, fileDownloadBase, ...context } = envelope.context;
     const method = isRecord(envelope.request) && typeof envelope.request.method === "string"
       ? envelope.request.method
       : undefined;
@@ -217,18 +221,114 @@ export class SessionBroker {
       ...(signedIn ? [] : [signInUrl ? `Moodle is not signed in yet; ask the user to open ${signInUrl} and sign in.` : "Moodle is not signed in yet; ask the user to run moodle mcp login."]),
       ...(latest && isNewerVersion(latest, VERSION) ? [`${updateHint(VERSION, latest)} to redeploy this server.`] : []),
     ];
-    const serverKey = `${signInUrl ?? ""}\0${instructions.join("\n")}`;
+    const serverKey = `${signInUrl ?? ""}\0${fileDownloadBase ?? ""}\0${instructions.join("\n")}`;
     let server: MoodleMcpServer;
     if (this.cachedServer && this.cachedServer.gateway === gateway && this.cachedServer.key === serverKey) {
       server = this.cachedServer.server;
     } else {
-      server = createMoodleMcpServer(gateway, { instructions, ...(signInUrl ? { signInUrl } : {}) });
+      server = createMoodleMcpServer(gateway, {
+        instructions,
+        ...(signInUrl ? { signInUrl } : {}),
+        ...(fileDownloadBase
+          ? {
+              fileDownloadBase,
+              signFileDownloadUrl: (ref: string) => signFileDownloadUrl({
+                baseUrl: fileDownloadBase,
+                ref,
+                secret: this.env.SESSION_ENCRYPTION_KEY,
+                now: this.now(),
+              }),
+            }
+          : {}),
+      });
       this.cachedServer = { gateway, key: serverKey, server };
     }
     const response = method === "tools/call"
       ? await this.toolCallSemaphore.run(() => server.handle(envelope.request, context))
       : await server.handle(envelope.request, context);
     return Response.json({ response }, { headers: { "cache-control": "private, no-store" } });
+  }
+
+  private async handleFile(request: Request, url: URL): Promise<Response> {
+    const ref = url.searchParams.get("ref")?.trim() ?? "";
+    if (!ref) {
+      return problemResponse(400, "INVALID_FILE_REF", "Bad Request", "The ref query parameter is required.");
+    }
+    const session = await this.loadSession();
+    let live = session && isLive(session, this.now()) ? session : null;
+    if (!live) live = await this.renewOnce(session);
+    if (!live) {
+      return problemResponse(401, "MOODLE_AUTH_REQUIRED", "Unauthorized", "Moodle is not signed in, or the session has expired.");
+    }
+    const gateway = this.gatewayFor(live);
+    const range = validByteRange(request.headers.get("range"));
+    try {
+      // Hold the semaphore only until upstream response headers arrive so streaming a large
+      // file never blocks concurrent MCP tool calls and never buffers the file in Worker RAM.
+      const stream = await this.toolCallSemaphore.run(async () => {
+        const source = await createIntentService(gateway).fileSource(ref);
+        if (gateway.openFileStream) {
+          return gateway.openFileStream({ source, ...(range ? { range } : {}) });
+        }
+        const file = await gateway.getFile({ source });
+        const raw = decodeBase64(file.blob);
+        return {
+          name: file.name,
+          mimeType: file.mimeType,
+          ...(file.charset ? { charset: file.charset } : {}),
+          bytes: file.bytes,
+          uri: file.uri,
+          status: 200,
+          contentLength: raw.byteLength,
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              if (raw.byteLength > 0) controller.enqueue(raw);
+              controller.close();
+            },
+          }),
+          cancel: async () => {},
+        };
+      });
+      const contentType = stream.charset ? `${stream.mimeType}; charset=${stream.charset}` : stream.mimeType;
+      const headers: Record<string, string> = {
+        "content-type": contentType,
+        "content-disposition": contentDispositionHeader(stream.name),
+        "cache-control": "private, no-store",
+        "x-content-type-options": "nosniff",
+      };
+      if (stream.contentLength !== undefined) headers["content-length"] = String(stream.contentLength);
+      if (stream.contentRange) headers["content-range"] = stream.contentRange;
+      if (stream.acceptRanges) headers["accept-ranges"] = stream.acceptRanges;
+      if (stream.status === 416) {
+        await stream.cancel();
+        return new Response(null, { status: 416, headers });
+      }
+      return new Response(stream.body, { status: stream.status, headers });
+    } catch (error) {
+      if (error instanceof ReferenceError) {
+        const status = error.code === "ambiguous" ? 409 : 404;
+        return problemResponse(status, error.code.toUpperCase(), status === 409 ? "Conflict" : "Not Found", error.message);
+      }
+      if (error instanceof MoodleGatewayError) {
+        if (error.code === "MOODLE_AUTH_REQUIRED" || error.code === "auth") {
+          return problemResponse(401, "MOODLE_AUTH_REQUIRED", "Unauthorized", error.message);
+        }
+        if (error.code === "MOODLE_FILE_NOT_FOUND") {
+          return problemResponse(404, error.code, "Not Found", error.message);
+        }
+        if (error.code === "MOODLE_FILE_TOO_LARGE") {
+          return problemResponse(413, error.code, "Payload Too Large", error.message);
+        }
+        if (error.code === "MOODLE_UPSTREAM_ERROR") {
+          return problemResponse(502, error.code, "Bad Gateway", error.message);
+        }
+        return problemResponse(400, error.code, "Bad Request", error.message);
+      }
+      if (error instanceof MoodleClientCoreApiError && error.code === "auth") {
+        return problemResponse(401, "MOODLE_AUTH_REQUIRED", "Unauthorized", "Moodle is not signed in, or the session has expired.");
+      }
+      return problemResponse(502, "MOODLE_UPSTREAM_ERROR", "Bad Gateway", "Moodle could not download the requested file.");
+    }
   }
 
   // The record can call a session live after Moodle has dropped it, so a refused
@@ -1036,12 +1136,38 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isMcpEnvelope(value: unknown): value is { request: unknown; context: McpRequestContext & { signInUrl?: string } } {
+function isMcpEnvelope(value: unknown): value is { request: unknown; context: McpRequestContext & { signInUrl?: string; fileDownloadBase?: string } } {
   if (!isRecord(value) || !("request" in value) || !isRecord(value.context)) return false;
   return (value.context.signInUrl === undefined || (typeof value.context.signInUrl === "string" && value.context.signInUrl.startsWith("https://")))
+    && (value.context.fileDownloadBase === undefined || (typeof value.context.fileDownloadBase === "string" && value.context.fileDownloadBase.startsWith("https://")))
     && (value.context.protocolVersion === undefined || typeof value.context.protocolVersion === "string")
     && (value.context.method === undefined || typeof value.context.method === "string")
     && (value.context.toolName === undefined || typeof value.context.toolName === "string");
+}
+
+function decodeBase64(blob: string): Uint8Array<ArrayBuffer> {
+  const NodeBuffer = (globalThis as { Buffer?: { from(input: string, encoding: "base64"): Uint8Array } }).Buffer;
+  if (NodeBuffer) {
+    const raw = NodeBuffer.from(blob, "base64");
+    const copy = new Uint8Array(new ArrayBuffer(raw.byteLength));
+    copy.set(raw);
+    return copy;
+  }
+  const binary = atob(blob);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function validByteRange(header: string | null): string | undefined {
+  const value = header?.trim();
+  if (!value) return undefined;
+  return /^bytes=(?:\d+-\d*|-\d+)$/iu.test(value) ? value : undefined;
+}
+
+function contentDispositionHeader(filename: string): string {
+  const ascii = filename.replace(/[\r\n"\\]/gu, "_").replace(/[^\x20-\x7e]/gu, "_") || "download";
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
 function isLive(session: StoredSession, now: number): boolean {

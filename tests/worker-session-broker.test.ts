@@ -2,6 +2,7 @@ import { LATEST_VERSION_URL } from "../src/update-core.js";
 import { VERSION } from "../src/version.js";
 import {
   SessionBroker,
+  verifyFileDownloadSignature,
   type DurableObjectStateLike,
   type DurableObjectStorageLike,
   type MoodleSessionUpstream,
@@ -860,5 +861,155 @@ describe("SessionBroker renewal from a Moodle mobile token", () => {
     expect(r1.status).toBe(200);
     expect(r2.status).toBe(200);
     expect(peak).toBe(1);
+  });
+
+  it("issues short-lived signed download_url for >256 KiB files and streams >16 MiB files via GET /file and Range chunks", async () => {
+    const pdfBytes = Buffer.alloc(300 * 1024, 0x25);
+    const hugeSize = 20 * 1024 * 1024;
+    const hugeChunk = Buffer.from("%PDF-1.7\nreference-book-content");
+    let smallCalls = 0;
+    let hugeStreamBodyRead = false;
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      const range = new Headers(init?.headers).get("range");
+      if (url.pathname === "/pluginfile.php/1/mod_resource/content/1/lecture.pdf") {
+        smallCalls += 1;
+        return new Response(pdfBytes, {
+          status: 200,
+          headers: {
+            "content-type": "application/pdf",
+            "content-length": String(pdfBytes.length),
+            "content-disposition": 'attachment; filename="lecture.pdf"',
+            "accept-ranges": "bytes",
+          },
+        });
+      }
+      if (url.pathname === "/pluginfile.php/1/mod_resource/content/1/textbook.pdf") {
+        if (range === "bytes=0-15") {
+          return new Response(hugeChunk.subarray(0, 16), {
+            status: 206,
+            headers: {
+              "content-type": "application/pdf",
+              "content-length": "16",
+              "content-range": `bytes 0-15/${hugeSize}`,
+              "content-disposition": 'attachment; filename="textbook.pdf"',
+              "accept-ranges": "bytes",
+            },
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            hugeStreamBodyRead = true;
+            controller.enqueue(hugeChunk);
+            controller.close();
+          },
+        }, { highWaterMark: 0 });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "application/pdf",
+            "content-length": String(hugeSize),
+            "content-disposition": 'attachment; filename="textbook.pdf"',
+            "accept-ranges": "bytes",
+          },
+        });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const nowMs = 1_700_000_000_000;
+    const brokerEnv = env();
+    const broker = new SessionBroker(state(), brokerEnv, { upstream: validUpstream(), fetchImpl, now: () => nowMs });
+    await putSession(broker, candidate(OLD_COOKIE, null));
+    const smallUrl = `${MOODLE_ORIGIN}/pluginfile.php/1/mod_resource/content/1/lecture.pdf`;
+    const hugeUrl = `${MOODLE_ORIGIN}/pluginfile.php/1/mod_resource/content/1/textbook.pdf`;
+
+    // 1. Default MCP file call probes headers, omits >256 KiB blob, and returns a 5-min signed download_url.
+    const mcpRes = await broker.fetch(new Request("https://session-broker/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        request: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "file", arguments: { ref: smallUrl } } },
+        context: { protocolVersion: "2025-06-18", method: "tools/call", fileDownloadBase: "https://moodle-mcp.example.workers.dev/file" },
+      }),
+    }));
+    const mcpBody = await mcpRes.json() as { response: { result: { structuredContent: { file: Record<string, unknown> } } } };
+    const smallMeta = mcpBody.response.result.structuredContent.file;
+    expect(smallMeta).toMatchObject({
+      name: "lecture.pdf",
+      bytes: pdfBytes.length,
+      omitted_blob: true,
+      download_url_expires_at: new Date(nowMs + 5 * 60 * 1000).toISOString(),
+    });
+    const signedUrl = new URL(String(smallMeta.download_url));
+    expect(signedUrl.origin).toBe("https://moodle-mcp.example.workers.dev");
+    expect(signedUrl.pathname).toBe("/file");
+    expect(signedUrl.searchParams.get("ref")).toBe(smallUrl);
+    await expect(verifyFileDownloadSignature({
+      origin: signedUrl.origin,
+      ref: signedUrl.searchParams.get("ref") ?? "",
+      exp: signedUrl.searchParams.get("exp"),
+      sig: signedUrl.searchParams.get("sig"),
+      secrets: [brokerEnv.SESSION_ENCRYPTION_KEY],
+      now: nowMs,
+    })).resolves.toBe("valid");
+    expect(smallCalls).toBe(1);
+
+    // 2. GET /file?ref=... streams the raw bytes directly; a second GET hits the warm DO cache.
+    const rawRes = await broker.fetch(new Request(`https://session-broker/file?ref=${encodeURIComponent(smallUrl)}`));
+    expect(rawRes.status).toBe(200);
+    expect(rawRes.headers.get("content-type")).toBe("application/pdf");
+    expect(rawRes.headers.get("content-disposition")).toContain('filename="lecture.pdf"');
+    expect(rawRes.headers.get("cache-control")).toBe("private, no-store");
+    expect(Buffer.from(await rawRes.arrayBuffer()).equals(pdfBytes)).toBe(true);
+    expect(smallCalls).toBe(2);
+    const cachedRawRes = await broker.fetch(new Request(`https://session-broker/file?ref=${encodeURIComponent(smallUrl)}`));
+    expect(Buffer.from(await cachedRawRes.arrayBuffer()).equals(pdfBytes)).toBe(true);
+    expect(smallCalls).toBe(2);
+
+    // 3. A >16 MiB reference book returns metadata + signed download_url without reading body bytes.
+    const hugeMetaRes = await broker.fetch(new Request("https://session-broker/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        request: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "file", arguments: { ref: hugeUrl } } },
+        context: { protocolVersion: "2025-06-18", method: "tools/call", fileDownloadBase: "https://moodle-mcp.example.workers.dev/file" },
+      }),
+    }));
+    const hugeMetaBody = await hugeMetaRes.json() as { response: { result: { structuredContent: { file: Record<string, unknown> } } } };
+    expect(hugeMetaBody.response.result.structuredContent.file).toMatchObject({
+      name: "textbook.pdf",
+      bytes: hugeSize,
+      omitted_blob: true,
+    });
+    expect(hugeStreamBodyRead).toBe(false);
+
+    // 4. GET /file streams the >16 MiB file (and honors Range) without hitting the 16 MiB cap.
+    const hugeRangeRes = await broker.fetch(new Request(`https://session-broker/file?ref=${encodeURIComponent(hugeUrl)}`, {
+      headers: { range: "bytes=0-15" },
+    }));
+    expect(hugeRangeRes.status).toBe(206);
+    expect(hugeRangeRes.headers.get("content-range")).toBe(`bytes 0-15/${hugeSize}`);
+    expect(Buffer.from(await hugeRangeRes.arrayBuffer()).equals(hugeChunk.subarray(0, 16))).toBe(true);
+
+    // 5. MCP offset/max_bytes reads >16 MiB chunks via HTTP Range without buffering the whole file.
+    const hugeChunkRes = await broker.fetch(new Request("https://session-broker/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        request: { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "file", arguments: { ref: hugeUrl, offset: 0, max_bytes: 16 } } },
+        context: { protocolVersion: "2025-06-18", method: "tools/call", fileDownloadBase: "https://moodle-mcp.example.workers.dev/file" },
+      }),
+    }));
+    const hugeChunkBody = await hugeChunkRes.json() as {
+      response: { result: { structuredContent: { file: Record<string, unknown> }; content: Array<{ resource?: { blob?: string } }> } };
+    };
+    expect(hugeChunkBody.response.result.structuredContent.file).toMatchObject({
+      name: "textbook.pdf",
+      bytes: hugeSize,
+      offset: 0,
+      returned_bytes: 16,
+      has_more: true,
+    });
+    expect(Buffer.from(hugeChunkBody.response.result.content[1]!.resource!.blob!, "base64").equals(hugeChunk.subarray(0, 16))).toBe(true);
   });
 });

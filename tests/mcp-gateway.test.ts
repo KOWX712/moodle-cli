@@ -190,6 +190,103 @@ describe("Moodle gateway", () => {
     await expect(streamedOversized.getFile({ source: "https://moodle.example.edu/pluginfile.php/1/large.pdf" }))
       .rejects.toMatchObject({ code: "MOODLE_FILE_TOO_LARGE" });
   });
+
+  it("streams oversized (>16 MiB) files without buffering and slices via Range or streaming 200 fallback", async () => {
+    const client = fakeClient();
+    const fileUrl = "https://moodle.example.edu/pluginfile.php/1/textbook.pdf";
+    const totalSize = 20 * 1024 * 1024;
+
+    // 1. openFileStream handles >16 MiB files and forwards Range / Content-Range headers.
+    const seenRanges: Array<string | null> = [];
+    const streamingGateway = createMoodleGateway({
+      ...client,
+      requestAbsolute: async (url, init) => {
+        const range = new Headers(init?.headers).get("range");
+        seenRanges.push(range);
+        if (range === "bytes=0-3") {
+          return responseAt(url, new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
+            "content-type": "application/pdf",
+            "content-length": "4",
+            "content-range": `bytes 0-3/${totalSize}`,
+            "accept-ranges": "bytes",
+          }, 206);
+        }
+        if (range === `bytes=${totalSize}-${totalSize + 3}`) {
+          return responseAt(url, "", {
+            "content-type": "application/pdf",
+            "content-range": `bytes */${totalSize}`,
+          }, 416);
+        }
+        return responseAt(url, new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]), {
+          "content-type": "application/pdf",
+          "content-length": String(totalSize),
+          "accept-ranges": "bytes",
+        });
+      },
+    });
+
+    const stream = await streamingGateway.openFileStream!({ source: fileUrl });
+    expect(stream.name).toBe("textbook.pdf");
+    expect(stream.bytes).toBe(totalSize);
+    expect(stream.status).toBe(200);
+    expect(stream.acceptRanges).toBe("bytes");
+    await stream.cancel();
+
+    // 2. getFileRange uses HTTP 206 Partial Content for >16 MiB files without buffering the whole file.
+    const partial = await streamingGateway.getFileRange!({ source: fileUrl, offset: 0, maxBytes: 4 });
+    expect(partial).toEqual({
+      name: "textbook.pdf",
+      mimeType: "application/pdf",
+      bytes: totalSize,
+      uri: fileUrl,
+      offset: 0,
+      returnedBytes: 4,
+      hasMore: true,
+      blob: Buffer.from([0x25, 0x50, 0x44, 0x46]).toString("base64"),
+    });
+    expect(seenRanges).toContain("bytes=0-3");
+
+    // 3. 416 Range Not Satisfiable returns an empty terminal slice.
+    const eofSlice = await streamingGateway.getFileRange!({ source: fileUrl, offset: totalSize, maxBytes: 4 });
+    expect(eofSlice).toMatchObject({ bytes: totalSize, offset: totalSize, returnedBytes: 0, hasMore: false, blob: "" });
+
+    // 4. Fallback when upstream ignores Range and returns 200 OK: skips offset and cancels after maxBytes.
+    let cancelled = false;
+    const payload = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+    const fallbackGateway = createMoodleGateway({
+      ...client,
+      requestAbsolute: async (url) => {
+        let step = 0;
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (step === 0) {
+              step += 1;
+              controller.enqueue(payload.subarray(0, 5));
+            } else if (step === 1) {
+              step += 1;
+              controller.enqueue(payload.subarray(5, 8));
+            } else if (step === 2) {
+              step += 1;
+              controller.enqueue(payload.subarray(8));
+            } else {
+              controller.close();
+            }
+          },
+          cancel() {
+            cancelled = true;
+          },
+        }, { highWaterMark: 0 });
+        return responseAt(url, body, {
+          "content-type": "application/pdf",
+          "content-length": String(payload.byteLength),
+        });
+      },
+    });
+    const fallbackSlice = await fallbackGateway.getFileRange!({ source: fileUrl, offset: 3, maxBytes: 4 });
+    expect(Buffer.from(fallbackSlice.blob, "base64")).toEqual(Buffer.from([13, 14, 15, 16]));
+    expect(fallbackSlice).toMatchObject({ bytes: 10, offset: 3, returnedBytes: 4, hasMore: true });
+    expect(cancelled).toBe(true);
+  });
 });
 
 function fakeClient(): MoodleClientPort {
@@ -294,8 +391,8 @@ function fakeClient(): MoodleClientPort {
   };
 }
 
-function responseAt(url: string, body: BodyInit, headers: HeadersInit): Response {
-  const response = new Response(body, { headers });
+function responseAt(url: string, body: BodyInit, headers: HeadersInit, status = 200): Response {
+  const response = new Response(body, { status, headers });
   Object.defineProperty(response, "url", { value: url });
   return response;
 }

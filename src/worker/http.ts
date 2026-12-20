@@ -1,4 +1,4 @@
-import { hasQueryCredential, readBearerToken, verifyBearerToken } from "./auth.js";
+import { hasQueryCredential, readBearerToken, verifyBearerToken, verifyFileDownloadSignature } from "./auth.js";
 import { createAuthBrokerApi, isOAuthRoute, parseAllowedRedirectHosts, type AuthBrokerApi } from "./auth-broker.js";
 import { AUTHORIZE_PATH, DEFAULT_CLIENT_HOSTS, LOGIN_PATH, matchesAllowedHost, PROTECTED_RESOURCE_METADATA_PATH } from "./oauth.js";
 import { problemResponse } from "./problems.js";
@@ -9,6 +9,7 @@ import { VERSION } from "../version.js";
 export const HEALTH_PATH = "/healthz";
 export const READY_PATH = "/readyz";
 export const MCP_PATH = "/mcp";
+export const FILE_PATH = "/file";
 export const SESSION_PATH = "/session";
 export const SESSION_TOUCH_PATH = "/session/touch";
 export const PAIR_PATH = "/pair";
@@ -22,6 +23,8 @@ export interface WorkerEnv {
   MCP_ACCESS_TOKEN_PREVIOUS_DIGEST?: string;
   SESSION_SYNC_TOKEN_DIGEST: string;
   SESSION_SYNC_TOKEN_PREVIOUS_DIGEST?: string;
+  SESSION_ENCRYPTION_KEY?: string;
+  SESSION_ENCRYPTION_KEY_PREVIOUS?: string;
   TOKEN_OVERLAP_EXPIRES_AT?: string;
   OAUTH_ALLOWED_REDIRECT_HOSTS?: string;
   SESSION_BROKER?: DurableObjectNamespaceLike;
@@ -44,10 +47,12 @@ export interface WorkerMcpContext {
   method?: string;
   toolName?: string;
   signInUrl?: string;
+  fileDownloadBase?: string;
 }
 
 export interface SessionBrokerApi {
   handleMcp(body: unknown, context: WorkerMcpContext): Promise<unknown | null>;
+  fetchFile?(ref: string, options?: { range?: string }): Promise<Response>;
   ready(): Promise<Response>;
   replaceSession(request: Request): Promise<Response>;
   touch(): Promise<Response>;
@@ -135,6 +140,46 @@ export function createWorkerHandler(dependencies: WorkerDependencies): WorkerHan
           });
         }
 
+        if (url.pathname === FILE_PATH) {
+          if (request.method !== "GET") {
+            return problemResponse(405, "METHOD_NOT_ALLOWED", "Method Not Allowed", "The file route accepts GET requests only.", {
+              allow: "GET",
+            });
+          }
+          const ref = url.searchParams.get("ref")?.trim() ?? "";
+          let authorized = await authorizeMcpRequest(request, url, env, dependencies);
+          let authErrorDetail = "A valid Bearer token is required.";
+          if (!authorized && (url.searchParams.has("sig") || url.searchParams.has("exp"))) {
+            const verdict = await verifyFileDownloadSignature({
+              origin: issuerOrigin(url, env),
+              ref,
+              exp: url.searchParams.get("exp"),
+              sig: url.searchParams.get("sig"),
+              secrets: [env.SESSION_ENCRYPTION_KEY, env.SESSION_ENCRYPTION_KEY_PREVIOUS],
+            });
+            if (verdict === "valid") {
+              authorized = true;
+            } else if (verdict === "expired") {
+              authErrorDetail = "The signed file download link has expired. Call the file tool again for a fresh link.";
+            } else {
+              authErrorDetail = "A valid Bearer token or signed download link is required.";
+            }
+          }
+          if (!authorized) {
+            return unauthorized(authErrorDetail, resourceMetadataUrl(url, env));
+          }
+          if (!ref) {
+            return problemResponse(400, "INVALID_FILE_REF", "Bad Request", "The ref query parameter is required.");
+          }
+          const broker = resolveBroker(dependencies, env);
+          if (broker instanceof Response) return broker;
+          if (!broker.fetchFile) {
+            return problemResponse(501, "FILE_DOWNLOAD_UNAVAILABLE", "Not Implemented", "Direct file downloads are not configured on this server.");
+          }
+          const range = request.headers.get("range")?.trim() || undefined;
+          return range ? broker.fetchFile(ref, { range }) : broker.fetchFile(ref);
+        }
+
         if (url.pathname === MCP_PATH) {
           if (!await authorizeMcpRequest(request, url, env, dependencies)) {
             return unauthorized("A valid Bearer token is required.", resourceMetadataUrl(url, env));
@@ -142,7 +187,8 @@ export function createWorkerHandler(dependencies: WorkerDependencies): WorkerHan
           const server = typeof dependencies.mcpServer === "function"
             ? dependencies.mcpServer(env)
             : dependencies.mcpServer;
-          return handleMcpRequest(request, server, env.BROWSER ? `${issuerOrigin(url, env)}${LOGIN_PATH}` : undefined);
+          const fileDownloadBase = `${issuerOrigin(url, env)}${FILE_PATH}`;
+          return handleMcpRequest(request, server, env.BROWSER ? `${issuerOrigin(url, env)}${LOGIN_PATH}` : undefined, fileDownloadBase);
         }
 
         if (url.pathname === READY_PATH && request.method === "GET") {
@@ -194,6 +240,10 @@ export function createDurableObjectBrokerApi(namespace: DurableObjectNamespaceLi
       const envelope = await response.json() as { response?: unknown | null };
       return envelope.response ?? null;
     },
+    fetchFile: (ref, options) => stub.fetch(new Request(
+      `https://session-broker/file?ref=${encodeURIComponent(ref)}`,
+      options?.range ? { headers: { range: options.range } } : undefined,
+    )),
     ready: () => stub.fetch(new Request("https://session-broker/readyz")),
     async replaceSession(request) {
       return stub.fetch(new Request("https://session-broker/session", {
@@ -327,7 +377,12 @@ interface JsonRpcRequest {
   params?: unknown;
 }
 
-async function handleMcpRequest(request: Request, server: MoodleMcpServerLike, signInUrl: string | undefined): Promise<Response> {
+async function handleMcpRequest(
+  request: Request,
+  server: MoodleMcpServerLike,
+  signInUrl: string | undefined,
+  fileDownloadBase?: string,
+): Promise<Response> {
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
     return problemResponse(415, "UNSUPPORTED_MEDIA_TYPE", "Unsupported Media Type", "MCP requests must use application/json.");
   }
@@ -353,6 +408,7 @@ async function handleMcpRequest(request: Request, server: MoodleMcpServerLike, s
       method: request.headers.get("mcp-method") ?? undefined,
       toolName: request.headers.get("mcp-name") ?? undefined,
       ...(signInUrl ? { signInUrl } : {}),
+      ...(fileDownloadBase && body.method === "tools/call" ? { fileDownloadBase } : {}),
     });
     if (response === null) return new Response(null, { status: 202 });
     if (isUnsupportedProtocolVersionResponse(response)) {

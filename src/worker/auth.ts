@@ -33,6 +33,113 @@ export async function verifyBearerToken(authorization: string | null, allowedDig
   return verifySecret(token, allowedDigests);
 }
 
+export const FILE_DOWNLOAD_URL_TTL_MS = 5 * 60 * 1000;
+const FILE_DOWNLOAD_KEY_DOMAIN = "moodle-mcp-file-download-v1\0";
+const FILE_DOWNLOAD_KEYS = new Map<string, Promise<CryptoKey>>();
+
+export async function signFileDownloadUrl(options: {
+  baseUrl: string;
+  ref: string;
+  secret: string;
+  now?: number;
+  ttlMs?: number;
+}): Promise<{ url: string; expiresAt: string }> {
+  const ref = options.ref.trim();
+  if (!ref) throw new Error("A file ref is required to sign a download URL.");
+  if (!options.secret) throw new Error("A signing secret is required to sign a download URL.");
+  const url = new URL(options.baseUrl);
+  const ttlMs = Math.max(1_000, options.ttlMs ?? FILE_DOWNLOAD_URL_TTL_MS);
+  const exp = Math.floor(((options.now ?? Date.now()) + ttlMs) / 1000);
+  const key = await importFileDownloadKey(options.secret);
+  const payload = fileDownloadPayload(url.origin, ref, exp);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, ENCODER.encode(payload)));
+  url.search = "";
+  url.hash = "";
+  url.searchParams.set("ref", ref);
+  url.searchParams.set("exp", String(exp));
+  url.searchParams.set("sig", toBase64Url(mac));
+  return { url: url.toString(), expiresAt: new Date(exp * 1000).toISOString() };
+}
+
+export async function verifyFileDownloadSignature(options: {
+  origin: string;
+  ref: string;
+  exp: string | null;
+  sig: string | null;
+  secrets: Array<string | undefined>;
+  now?: number;
+}): Promise<"valid" | "expired" | "invalid"> {
+  const ref = options.ref.trim();
+  const expRaw = options.exp?.trim() ?? "";
+  const sigRaw = options.sig?.trim() ?? "";
+  if (!ref || !/^\d{1,12}$/u.test(expRaw) || !/^[A-Za-z0-9_-]{32,128}$/u.test(sigRaw)) {
+    return "invalid";
+  }
+  const exp = Number(expRaw);
+  if (!Number.isSafeInteger(exp) || exp <= 0) return "invalid";
+  const sigBytes = fromBase64Url(sigRaw);
+  if (!sigBytes || sigBytes.byteLength !== 32) return "invalid";
+  const payload = ENCODER.encode(fileDownloadPayload(options.origin, ref, exp));
+  let matched = false;
+  for (const secret of options.secrets) {
+    if (!secret) continue;
+    const key = await importFileDownloadKey(secret);
+    if (await crypto.subtle.verify("HMAC", key, sigBytes, payload)) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return "invalid";
+  return exp * 1000 > (options.now ?? Date.now()) ? "valid" : "expired";
+}
+
+function fileDownloadPayload(origin: string, ref: string, exp: number): string {
+  return `v1\0${origin}\0${ref}\0${exp}`;
+}
+
+async function importFileDownloadKey(secret: string): Promise<CryptoKey> {
+  let pending = FILE_DOWNLOAD_KEYS.get(secret);
+  if (!pending) {
+    pending = (async () => {
+      const material = await crypto.subtle.digest("SHA-256", ENCODER.encode(`${FILE_DOWNLOAD_KEY_DOMAIN}${secret}`));
+      return crypto.subtle.importKey("raw", material, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+    })();
+    pending.catch(() => {
+      if (FILE_DOWNLOAD_KEYS.get(secret) === pending) FILE_DOWNLOAD_KEYS.delete(secret);
+    });
+    if (FILE_DOWNLOAD_KEYS.size >= MAX_CACHED_KEYS) FILE_DOWNLOAD_KEYS.clear();
+    FILE_DOWNLOAD_KEYS.set(secret, pending);
+  }
+  return pending;
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64url");
+  }
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+}
+
+function fromBase64Url(value: string): Uint8Array<ArrayBuffer> | null {
+  try {
+    if (typeof Buffer !== "undefined") {
+      const buf = Buffer.from(value, "base64url");
+      return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+    }
+    const normalized = value.replaceAll("-", "+").replaceAll("_", "/");
+    const binary = atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "="));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
 const QUERY_CREDENTIAL_NAMES = new Set(["access_token", "api_key", "apikey", "authorization", "bearer", "token"]);
 
 export function hasQueryCredential(url: URL): boolean {

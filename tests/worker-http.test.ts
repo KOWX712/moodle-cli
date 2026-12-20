@@ -1,5 +1,5 @@
 import { VERSION } from "../src/version.js";
-import { createWorkerHandler, digestBearerToken, type SessionBrokerApi, type WorkerEnv } from "../src/worker/index.js";
+import { createWorkerHandler, digestBearerToken, signFileDownloadUrl, type SessionBrokerApi, type WorkerEnv } from "../src/worker/index.js";
 import workerEntrypoint from "../src/worker/entry.js";
 
 const ACCESS_TOKEN = "access-token";
@@ -493,5 +493,116 @@ describe("Cloudflare Worker HTTP transport", () => {
     const body = await response.text();
     expect(JSON.parse(body)).toMatchObject({ status: 503, code: "SESSION_UNAVAILABLE" });
     expect(body).not.toContain("secret-detail");
+  });
+
+  it("serves authenticated raw file downloads on GET /file and forwards fileDownloadBase on tools/call", async () => {
+    const fetchFile = vi.fn(async (ref: string) => new Response(`pdf:${ref}`, {
+      status: 200,
+      headers: { "content-type": "application/pdf", "cache-control": "private, no-store" },
+    }));
+    const mcpServer = { handle: vi.fn(async () => ({ jsonrpc: "2.0", id: 1, result: { ok: true } })) };
+    const worker = createWorkerHandler({
+      mcpServer,
+      broker: () => ({ ...createBroker(), fetchFile }),
+    });
+    const env = await workerEnv();
+
+    // Unauthenticated GET /file is rejected.
+    const unauth = await worker.fetch(request("/file?ref=174347"), env);
+    expect(unauth.status).toBe(401);
+
+    // Authenticated GET /file streams the file from SessionBroker.
+    const ok = await worker.fetch(request("/file?ref=174347", {
+      headers: { authorization: `Bearer ${ACCESS_TOKEN}` },
+    }), env);
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get("content-type")).toBe("application/pdf");
+    expect(await ok.text()).toBe("pdf:174347");
+    expect(fetchFile).toHaveBeenCalledWith("174347");
+
+    // tools/call receives fileDownloadBase so large binary metadata points to GET /file.
+    await worker.fetch(request("/mcp", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ACCESS_TOKEN}`,
+        "content-type": "application/json",
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "file", arguments: { ref: 174347 } } }),
+    }), env);
+    expect(mcpServer.handle).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({ fileDownloadBase: `${ORIGIN}/file` }),
+    );
+  });
+
+  it("authorizes GET /file with short-lived single-file signed URLs, forwards Range, and rejects tampered or expired links", async () => {
+    const fetchFile = vi.fn(async (ref: string, options?: { range?: string }) => new Response(`pdf:${ref}:${options?.range ?? "full"}`, {
+      status: options?.range ? 206 : 200,
+      headers: {
+        "content-type": "application/pdf",
+        "cache-control": "private, no-store",
+        ...(options?.range ? { "content-range": "bytes 0-3/100" } : {}),
+      },
+    }));
+    const worker = createWorkerHandler({
+      mcpServer: { handle: vi.fn(async () => null) },
+      broker: () => ({ ...createBroker(), fetchFile }),
+    });
+    const currentKey = "current-session-encryption-key";
+    const previousKey = "previous-session-encryption-key";
+    const env: WorkerEnv = {
+      ...(await workerEnv()),
+      SESSION_ENCRYPTION_KEY: currentKey,
+      SESSION_ENCRYPTION_KEY_PREVIOUS: previousKey,
+    };
+
+    // Valid signed URL works with no Authorization header and forwards Range.
+    const signed = await signFileDownloadUrl({
+      baseUrl: `${ORIGIN}/file`,
+      ref: "174347",
+      secret: currentKey,
+    });
+    const signedPath = `${new URL(signed.url).pathname}${new URL(signed.url).search}`;
+    const ok = await worker.fetch(request(signedPath, { headers: { range: "bytes=0-3" } }), env);
+    expect(ok.status).toBe(206);
+    expect(await ok.text()).toBe("pdf:174347:bytes=0-3");
+    expect(fetchFile).toHaveBeenLastCalledWith("174347", { range: "bytes=0-3" });
+
+    // Key rotation overlap: a link signed with SESSION_ENCRYPTION_KEY_PREVIOUS remains valid until it expires.
+    const rotatedSigned = await signFileDownloadUrl({
+      baseUrl: `${ORIGIN}/file`,
+      ref: "174347",
+      secret: previousKey,
+    });
+    const rotatedRes = await worker.fetch(request(`${new URL(rotatedSigned.url).pathname}${new URL(rotatedSigned.url).search}`), env);
+    expect(rotatedRes.status).toBe(200);
+
+    // Tampered ref is rejected at the edge before touching SessionBroker.
+    const tamperedUrl = new URL(signed.url);
+    tamperedUrl.searchParams.set("ref", "999999");
+    fetchFile.mockClear();
+    const tampered = await worker.fetch(request(`${tamperedUrl.pathname}${tamperedUrl.search}`), env);
+    expect(tampered.status).toBe(401);
+    expect(fetchFile).not.toHaveBeenCalled();
+
+    // Tampered signature is rejected.
+    const badSigUrl = new URL(signed.url);
+    badSigUrl.searchParams.set("sig", "A".repeat(43));
+    const badSig = await worker.fetch(request(`${badSigUrl.pathname}${badSigUrl.search}`), env);
+    expect(badSig.status).toBe(401);
+    expect(fetchFile).not.toHaveBeenCalled();
+
+    // Expired signed URL is rejected with a clear expiry detail.
+    const expired = await signFileDownloadUrl({
+      baseUrl: `${ORIGIN}/file`,
+      ref: "174347",
+      secret: currentKey,
+      now: Date.now() - 10 * 60 * 1000,
+    });
+    const expiredRes = await worker.fetch(request(`${new URL(expired.url).pathname}${new URL(expired.url).search}`), env);
+    expect(expiredRes.status).toBe(401);
+    expect(await expiredRes.json()).toMatchObject({ detail: expect.stringContaining("expired") });
+    expect(fetchFile).not.toHaveBeenCalled();
   });
 });

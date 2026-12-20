@@ -25,7 +25,7 @@ Details live in two reference files: [setup, sign-in and the private MCP server]
 | discussion posts | `moodle threads show ID` | `moodle:thread` | increase offset until posts_total |
 | forum post text | `moodle forums search "QUERY" --unit UNIT` | `moodle:search_forums` | thread with discussion_id |
 | upload assignment files | `moodle submit "UNIT TASK" FILE... [--final]` | `moodle:submit` | dry_run (default) only plans; confirm with user, then rerun dry_run false; final submits permanently; without a draft stage saving requires final true |
-| download a file | `moodle dl "UNIT TASK" --to DIR` | `moodle:file` | read content or download large binaries via moodle dl |
+| download a file | `moodle dl "UNIT TASK" --to DIR` | `moodle:file` | read content, fetch signed download_url directly, read chunks with offset/max_bytes, or run moodle dl |
 | messages | `moodle messages list` | `moodle:messages` | conversation with id |
 | read a conversation | `moodle messages show ID` | `moodle:conversation` | increase offset for older messages |
 | calendar events | `moodle calendar --days 14` | `moodle:calendar` | item for an activity |

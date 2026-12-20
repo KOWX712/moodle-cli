@@ -120,8 +120,35 @@ const schemaBuilders = {
     output: () => { const { receiptSchema } = getShared(); return z.object({ submission: receiptSchema }); },
   },
   file: {
-    input: () => { const { input, ref } = getShared(); return input({ ref }); },
-    output: () => { const { id, s } = getShared(); return z.object({ file: z.object({ name: z.string(), mime_type: z.string(), bytes: id, uri: z.string(), truncated: z.boolean().optional(), returned_chars: id.optional(), total_chars: id.optional(), omitted_blob: z.boolean().optional(), hint: s }) }); },
+    input: () => {
+      const { input, ref } = getShared();
+      return input({
+        ref,
+        offset: z.number().int().nonnegative().optional(),
+        max_bytes: z.number().int().min(1).max(1024 * 1024).optional(),
+      });
+    },
+    output: () => {
+      const { id, s } = getShared();
+      return z.object({
+        file: z.object({
+          name: z.string(),
+          mime_type: z.string(),
+          bytes: id.optional(),
+          uri: z.string(),
+          truncated: z.boolean().optional(),
+          returned_chars: id.optional(),
+          total_chars: id.optional(),
+          omitted_blob: z.boolean().optional(),
+          offset: id.optional(),
+          returned_bytes: id.optional(),
+          has_more: z.boolean().optional(),
+          download_url: s,
+          download_url_expires_at: s,
+          hint: s,
+        }),
+      });
+    },
   },
   messages: {
     input: () => { const { input, limit } = getShared(); return input({ limit, offset: z.number().int().nonnegative().default(0) }); },

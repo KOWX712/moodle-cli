@@ -29,4 +29,4 @@ Detail modes return at most 20 rows across all units by default. `matched`, `ret
 Per-unit counts cover all rows matching types, before grade filtering and pagination;
 course totals remain Moodle's totals. Summary mode does not fetch deadlines or user data.
 List activity URLs follow `{siteurl}/mod/{type}/view.php?id={id}`; use item for the actual URL.
-File content is embedded in MCP resource blocks, limited to 16 MiB. CLI downloads stream to disk.
+Small files return inline over MCP (binaries up to 256 KiB, UTF-8 text up to 1 MiB, images up to 4 MiB). Larger files return a short-lived signed `download_url` that streams directly from the Worker with no size limit, or can be read in chunks up to 1 MiB via `offset`/`max_bytes`. CLI downloads stream to disk.

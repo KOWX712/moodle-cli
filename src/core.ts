@@ -21,9 +21,13 @@ export {
   createMoodleGateway,
   MoodleGatewayError,
   MAX_MCP_FILE_BYTES,
+  type FileRangeInput,
+  type FileStreamInput,
   type GatewayHooks,
   type MoodleClientPort,
   type MoodleFile,
+  type MoodleFileSlice,
+  type MoodleFileStream,
   type MoodleGateway,
 } from "./mcp/gateway.js";
 export { ReferenceError as MoodleReferenceError } from "./resolve.js";
