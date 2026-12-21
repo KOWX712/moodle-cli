@@ -1,3 +1,25 @@
+> [!IMPORTANT]
+> This repository is forked from [bunizao/moodle-cli](https://github.com/bunizao/moodle-cli) with additional `mobile_token` for long-life refresh cookie feature
+
+## For human
+- To install:
+  ```bash
+  git clone https://github.com/mmu-life/moodle-cli && cd moodle-cli
+  npm ci && npm run build && npm install -g .
+  ```
+
+## For agent to install as mcp
+- To install:
+  ```text
+  Read https://raw.githubusercontent.com/mmu-life/moodle-cli/mobile/docs/prompt/INSTALLATION.md and install moodle-cli
+  ```
+- To update:
+  ```text
+  Read https://raw.githubusercontent.com/mmu-life/moodle-cli/mobile/docs/prompt/UPDATE.md and update moodle-cli
+  ```
+
+---
+
 <p align="center"><a href="https://unicorn.tuuhub.com"><img src=".github/assets/hero.jpg" alt="moodle-cli: Moodle from your terminal, scripts and AI agent, part of unicorn" width="100%"></a></p>
 
 # moodle-cli
